@@ -1,0 +1,8 @@
+/vendor/
+/.phpunit.result.cache
+/.phpunit.cache/
+/.idea/
+/.vscode/
+/.env
+/composer.lock
+/benchmarks/results/local-*

@@ -1,0 +1,268 @@
+<?php
+
+namespace FacuM\EfficientQueues\Process;
+
+use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
+use FacuM\EfficientQueues\Console\CommandOptions;
+use FacuM\EfficientQueues\Events\ChildBooting;
+use FacuM\EfficientQueues\Events\ChildFinished;
+use FacuM\EfficientQueues\Ipc\IpcChannel;
+use FacuM\EfficientQueues\Support\Identifiers;
+use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
+
+class WorkerChildRunner
+{
+    private $application;
+    private $optionsFactory;
+
+    public function __construct($application, WorkerOptionsFactory $optionsFactory)
+    {
+        $this->application = $application;
+        $this->optionsFactory = $optionsFactory;
+    }
+
+    public function run($masterId, $slot, CommandOptions $commandOptions, IpcChannel $channel)
+    {
+        $this->setProcessTitle('efficient-queue: slot ' . $slot);
+        $this->dispatch(new ChildBooting($masterId, $slot, getmypid()));
+
+        $state = array(
+            'started' => false,
+            'finished' => false,
+            'run_id' => Identifiers::random(),
+            'started_at' => null,
+            'pending_job' => null,
+            'pending_payload' => null,
+            'exception_class' => null,
+            'exception_message' => null,
+            'pending_status' => null,
+        );
+
+        $this->registerFatalReporter($channel, $masterId, $slot, $state);
+
+        try {
+            $worker = $this->application->make('queue.worker');
+            $events = $this->application->make('events');
+            $this->listenForJobEvents($events, $worker, $channel, $masterId, $slot, $commandOptions, $state);
+
+            $channel->send('worker_ready', array(
+                'master_id' => $masterId,
+                'slot' => $slot,
+                'connection' => $commandOptions->get('connection'),
+                'queues' => $commandOptions->get('queue'),
+            ));
+
+            $workerOptions = $this->optionsFactory->make($commandOptions);
+            if ($commandOptions->bool('once') ||
+                ($commandOptions->bool('stop_when_empty') && !property_exists($workerOptions, 'stopWhenEmpty'))) {
+                $status = $worker->runNextJob(
+                    $commandOptions->get('connection'),
+                    $commandOptions->get('queue'),
+                    $workerOptions
+                );
+            } else {
+                $status = $worker->daemon(
+                    $commandOptions->get('connection'),
+                    $commandOptions->get('queue'),
+                    $workerOptions
+                );
+            }
+
+            $this->finishPendingException($channel, $state);
+
+            if (!$state['started']) {
+                $channel->send('worker_empty', array(
+                    'master_id' => $masterId,
+                    'slot' => $slot,
+                ));
+            }
+
+            $exitStatus = is_int($status) ? $status : 0;
+            $channel->send('worker_stopping', array(
+                'master_id' => $masterId,
+                'slot' => $slot,
+                'status' => $exitStatus,
+            ));
+            $this->dispatch(new ChildFinished($masterId, $slot, getmypid(), $exitStatus));
+
+            return $exitStatus;
+        } catch (\Throwable $exception) {
+            $channel->send('worker_exception', array(
+                'master_id' => $masterId,
+                'slot' => $slot,
+                'exception_class' => get_class($exception),
+                'exception_message' => $this->truncate($exception->getMessage()),
+            ));
+            $this->report($exception);
+            return 1;
+        }
+    }
+
+    private function listenForJobEvents($events, $worker, IpcChannel $channel, $masterId, $slot, CommandOptions $options, array &$state)
+    {
+        $events->listen(JobProcessing::class, function ($event) use ($channel, $masterId, $slot, $options, &$state) {
+            $state['started'] = true;
+            $state['started_at'] = microtime(true);
+            $state['pending_job'] = null;
+            $state['pending_payload'] = null;
+            $state['exception_class'] = null;
+            $state['exception_message'] = null;
+            $state['pending_status'] = null;
+            $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+            $payload['master_id'] = $masterId;
+            $payload['slot'] = $slot;
+            $payload['run_id'] = $state['run_id'];
+            $channel->send('job_started', $payload);
+        });
+
+        $events->listen(JobProcessed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
+            if (!$state['finished']) {
+                $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+                $payload['master_id'] = $masterId;
+                $payload['slot'] = $slot;
+                $payload['run_id'] = $state['run_id'];
+                $payload['status'] = $this->processedStatus($event->job);
+                $payload['duration_ms'] = $this->duration($state['started_at']);
+                $channel->send($payload['status'] === 'failed' ? 'job_failed' : 'job_finished', $payload);
+                $state['finished'] = true;
+            }
+            $worker->shouldQuit = true;
+        });
+
+        $events->listen(JobExceptionOccurred::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
+            if (!$state['finished']) {
+                $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+                $payload['master_id'] = $masterId;
+                $payload['slot'] = $slot;
+                $payload['run_id'] = $state['run_id'];
+                $state['pending_job'] = $event->job;
+                $state['pending_payload'] = $payload;
+                $state['exception_class'] = get_class($event->exception);
+                $state['exception_message'] = $this->truncate($event->exception->getMessage());
+                if ($state['pending_status'] === null) {
+                    $state['pending_status'] = 'exception';
+                }
+            }
+            $worker->shouldQuit = true;
+        });
+
+        $events->listen(JobFailed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
+            $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+            $payload['master_id'] = $masterId;
+            $payload['slot'] = $slot;
+            $payload['run_id'] = $state['run_id'];
+            $state['pending_job'] = $event->job;
+            $state['pending_payload'] = $payload;
+            $state['pending_status'] = 'failed';
+            $state['exception_class'] = get_class($event->exception);
+            $state['exception_message'] = $this->truncate($event->exception->getMessage());
+            $worker->shouldQuit = true;
+        });
+
+        $timedOutEvent = 'Illuminate\\Queue\\Events\\JobTimedOut';
+        if (class_exists($timedOutEvent)) {
+            $events->listen($timedOutEvent, function ($event) use ($channel, $masterId, $slot, $options, &$state) {
+                if ($state['finished']) {
+                    return;
+                }
+                $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+                $payload['master_id'] = $masterId;
+                $payload['slot'] = $slot;
+                $payload['run_id'] = $state['run_id'];
+                $payload['status'] = 'timed_out';
+                $payload['duration_ms'] = $this->duration($state['started_at']);
+                $payload['exception_class'] = 'Illuminate\\Queue\\TimeoutExceededException';
+                $payload['exception_message'] = 'The job exceeded its configured timeout.';
+                $channel->send('job_finished', $payload);
+                $state['finished'] = true;
+            });
+        }
+    }
+
+    private function finishPendingException(IpcChannel $channel, array &$state)
+    {
+        if ($state['finished'] || !$state['pending_payload']) {
+            return;
+        }
+
+        $payload = $state['pending_payload'];
+        $payload['status'] = $state['pending_status'] === 'failed'
+            ? 'failed'
+            : $this->processedStatus($state['pending_job']);
+        if ($payload['status'] === 'processed') {
+            $payload['status'] = $state['pending_status'] ?: 'exception';
+        }
+        $payload['duration_ms'] = $this->duration($state['started_at']);
+        $payload['exception_class'] = $state['exception_class'];
+        $payload['exception_message'] = $state['exception_message'];
+        $channel->send($payload['status'] === 'failed' ? 'job_failed' : 'job_finished', $payload);
+        $state['finished'] = true;
+    }
+
+    private function processedStatus($job)
+    {
+        if (method_exists($job, 'isReleased') && $job->isReleased()) {
+            return 'released';
+        }
+        if (method_exists($job, 'hasFailed') && $job->hasFailed()) {
+            return 'failed';
+        }
+        return 'processed';
+    }
+
+    private function duration($startedAt)
+    {
+        return $startedAt ? (int) round((microtime(true) - $startedAt) * 1000) : null;
+    }
+
+    private function truncate($message)
+    {
+        $limit = (int) $this->application['config']->get('efficient-queues.telemetry.exception_message_limit', 2048);
+        if (function_exists('mb_substr')) {
+            return mb_substr((string) $message, 0, $limit);
+        }
+        return substr((string) $message, 0, $limit);
+    }
+
+    private function registerFatalReporter(IpcChannel $channel, $masterId, $slot, array &$state)
+    {
+        register_shutdown_function(function () use ($channel, $masterId, $slot, &$state) {
+            $error = error_get_last();
+            if (!$error || !in_array($error['type'], array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR), true)) {
+                return;
+            }
+            $channel->send('worker_fatal', array(
+                'master_id' => $masterId,
+                'slot' => $slot,
+                'run_id' => $state['run_id'],
+                'started' => $state['started'],
+                'error_type' => $error['type'],
+                'error_message' => $this->truncate($error['message']),
+            ));
+        });
+    }
+
+    private function dispatch($event)
+    {
+        if ($this->application->bound('events')) {
+            $this->application->make('events')->dispatch($event);
+        }
+    }
+
+    private function report($exception)
+    {
+        if ($this->application->bound('Illuminate\\Contracts\\Debug\\ExceptionHandler')) {
+            $this->application->make('Illuminate\\Contracts\\Debug\\ExceptionHandler')->report($exception);
+        }
+    }
+
+    private function setProcessTitle($title)
+    {
+        if (function_exists('cli_set_process_title')) {
+            @cli_set_process_title($title);
+        }
+    }
+}

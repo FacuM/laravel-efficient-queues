@@ -1,0 +1,204 @@
+<?php
+
+namespace FacuM\EfficientQueues\Process;
+
+use DateTimeImmutable;
+use FacuM\EfficientQueues\Ipc\IpcChannel;
+use FacuM\EfficientQueues\Telemetry\NullTelemetryStore;
+use FacuM\EfficientQueues\Telemetry\TelemetryStoreFactory;
+
+class ObserverRunner
+{
+    private $application;
+    private $factory;
+
+    public function __construct($application, TelemetryStoreFactory $factory)
+    {
+        $this->application = $application;
+        $this->factory = $factory;
+    }
+
+    public function run($masterId, IpcChannel $channel)
+    {
+        $this->setProcessTitle('efficient-queue: observer');
+        $store = $this->resolveStore($channel);
+        $batch = array();
+        $running = true;
+        $lastFlush = microtime(true);
+        $lastRestartCheck = 0;
+        $lastDepthCheck = 0;
+        $lastPrune = 0;
+        $restartBaseline = null;
+        $queueContext = array();
+        $flushInterval = max(0.01, ((int) $this->config('telemetry.flush_interval_milliseconds', 250)) / 1000);
+        $batchSize = max(1, (int) $this->config('telemetry.batch_size', 100));
+
+        $channel->send('observer_ready', array('master_id' => $masterId));
+
+        while ($running) {
+            $read = array($channel->stream());
+            $write = null;
+            $except = null;
+            @stream_select($read, $write, $except, 0, 200000);
+
+            foreach ($channel->receive() as $event) {
+                if ($event['type'] === 'observer_shutdown') {
+                    $running = false;
+                    continue;
+                }
+                if ($event['type'] === 'master_started') {
+                    $queueContext = isset($event['payload']) ? $event['payload'] : array();
+                }
+                $batch[] = $event;
+            }
+
+            $now = microtime(true);
+            if ($batch && (count($batch) >= $batchSize || ($now - $lastFlush) >= $flushInterval)) {
+                $this->flush($store, $batch, $channel);
+                $batch = array();
+                $lastFlush = $now;
+            }
+
+            if (($now - $lastRestartCheck) >= 1) {
+                $restartValue = $this->restartValue();
+                if ($restartBaseline === null) {
+                    $restartBaseline = $restartValue;
+                    $channel->send('restart_baseline', array('value' => $restartValue));
+                } elseif ($restartValue !== null && $restartValue != $restartBaseline) {
+                    $channel->send('restart_requested', array('previous' => $restartBaseline, 'current' => $restartValue));
+                    $restartBaseline = $restartValue;
+                }
+                $lastRestartCheck = $now;
+            }
+
+            if ($queueContext && ($now - $lastDepthCheck) >= 5) {
+                $depthEvents = $this->queueDepthEvents($masterId, $queueContext);
+                if ($depthEvents) {
+                    $this->flush($store, $depthEvents, $channel);
+                }
+                $lastDepthCheck = $now;
+            }
+
+            if (($now - $lastPrune) >= 3600) {
+                $this->prune($store, $channel);
+                $lastPrune = $now;
+            }
+
+            if ($channel->isEof()) {
+                $running = false;
+            }
+        }
+
+        if ($batch) {
+            $this->flush($store, $batch, $channel);
+        }
+
+        return 0;
+    }
+
+    private function resolveStore(IpcChannel $channel)
+    {
+        try {
+            return $this->factory->make();
+        } catch (\Throwable $exception) {
+            $channel->send('observer_error', array(
+                'operation' => 'initialize_store',
+                'exception_class' => get_class($exception),
+                'exception_message' => $this->truncate($exception->getMessage()),
+            ));
+            return new NullTelemetryStore();
+        }
+    }
+
+    private function flush($store, array $events, IpcChannel $channel)
+    {
+        try {
+            $store->persist($events);
+        } catch (\Throwable $exception) {
+            $channel->send('observer_error', array(
+                'operation' => 'persist',
+                'dropped_events' => count($events),
+                'exception_class' => get_class($exception),
+                'exception_message' => $this->truncate($exception->getMessage()),
+            ));
+        }
+    }
+
+    private function prune($store, IpcChannel $channel)
+    {
+        try {
+            $days = max(1, (int) $this->config('telemetry.retention_days', 7));
+            $before = new DateTimeImmutable('-' . $days . ' days');
+            $store->prune($before);
+        } catch (\Throwable $exception) {
+            $channel->send('observer_error', array(
+                'operation' => 'prune',
+                'exception_class' => get_class($exception),
+                'exception_message' => $this->truncate($exception->getMessage()),
+            ));
+        }
+    }
+
+    private function restartValue()
+    {
+        try {
+            return $this->application->make('cache')->get('illuminate:queue:restart');
+        } catch (\Throwable $exception) {
+            return null;
+        }
+    }
+
+    private function queueDepthEvents($masterId, array $context)
+    {
+        $events = array();
+        $connectionName = isset($context['connection']) ? $context['connection'] : null;
+        $queueList = isset($context['queues']) ? $context['queues'] : null;
+        $queues = $queueList ? explode(',', $queueList) : array(null);
+
+        try {
+            $connection = $this->application->make('queue')->connection($connectionName);
+            foreach ($queues as $queue) {
+                $queue = $queue === null ? null : trim($queue);
+                $events[] = array(
+                    'type' => 'queue_depth',
+                    'timestamp' => gmdate('Y-m-d\TH:i:s\Z'),
+                    'pid' => getmypid(),
+                    'payload' => array(
+                        'master_id' => $masterId,
+                        'connection' => $connectionName,
+                        'queue' => $queue,
+                        'depth' => $connection->size($queue),
+                        'approximate' => in_array($this->queueDriver($connectionName), array('sqs'), true),
+                    ),
+                );
+            }
+        } catch (\Throwable $exception) {
+            return array();
+        }
+
+        return $events;
+    }
+
+    private function queueDriver($connectionName)
+    {
+        $name = $connectionName ?: $this->application['config']->get('queue.default');
+        return $this->application['config']->get('queue.connections.' . $name . '.driver');
+    }
+
+    private function config($key, $default)
+    {
+        return $this->application['config']->get('efficient-queues.' . $key, $default);
+    }
+
+    private function truncate($message)
+    {
+        return substr((string) $message, 0, 2048);
+    }
+
+    private function setProcessTitle($title)
+    {
+        if (function_exists('cli_set_process_title')) {
+            @cli_set_process_title($title);
+        }
+    }
+}

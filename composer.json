@@ -1,0 +1,70 @@
+{
+    "name": "facum/laravel-efficient-queues",
+    "description": "A copy-on-write, fork-per-job replacement for Laravel queue workers.",
+    "keywords": [
+        "laravel",
+        "queue",
+        "worker",
+        "pcntl",
+        "copy-on-write"
+    ],
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Facundo Montero"
+        }
+    ],
+    "require": {
+        "php": "^7.1 || ^8.0",
+        "ext-json": "*",
+        "ext-pcntl": "*",
+        "ext-posix": "*",
+        "illuminate/cache": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/console": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/contracts": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/database": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/queue": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/routing": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0",
+        "illuminate/support": "^5.5 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0 || ^12.0 || ^13.0"
+    },
+    "require-dev": {
+        "mockery/mockery": "^1.0",
+        "nikic/php-parser": "^4.15 || ^5.0",
+        "orchestra/testbench": "^3.5 || ^4.0 || ^5.0 || ^6.0 || ^7.0 || ^8.0 || ^9.0 || ^10.0 || ^11.0",
+        "phpunit/phpunit": "^7.5 || ^8.5 || ^9.6 || ^10.5 || ^11.0 || ^12.0"
+    },
+    "suggest": {
+        "mongodb/laravel-mongodb": "Use MongoDB for queue or dashboard telemetry storage on Laravel 10 and later.",
+        "ext-redis": "Use the PhpRedis Laravel queue driver."
+    },
+    "autoload": {
+        "psr-4": {
+            "FacuM\\EfficientQueues\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "FacuM\\EfficientQueues\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "FacuM\\EfficientQueues\\EfficientQueuesServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "test:unit": "phpunit --testsuite Unit",
+        "test:integration": "phpunit --testsuite Integration"
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "php-http/discovery": true
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
