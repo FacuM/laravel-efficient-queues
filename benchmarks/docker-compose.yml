@@ -1,0 +1,34 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+
+  benchmark:
+    build:
+      context: ..
+      dockerfile: benchmarks/Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      BENCHMARK_ASSERT_CONCURRENCY: ${BENCHMARK_ASSERT_CONCURRENCY:-32,64}
+      BENCHMARK_ASSERT_MINIMUM_SAVINGS: ${BENCHMARK_ASSERT_MINIMUM_SAVINGS:-25}
+      BENCHMARK_ASSERT_SCENARIO: ${BENCHMARK_ASSERT_SCENARIO:-read}
+      BENCHMARK_CONCURRENCIES: ${BENCHMARK_CONCURRENCIES:-1,8,32,64}
+      BENCHMARK_FIXTURE_MB: ${BENCHMARK_FIXTURE_MB:-64}
+      BENCHMARK_PACKAGE_REVISION: ${BENCHMARK_PACKAGE_REVISION:-working-tree}
+      BENCHMARK_QUEUE_COUNT: ${BENCHMARK_QUEUE_COUNT:-64}
+      BENCHMARK_RUNS: ${BENCHMARK_RUNS:-5}
+      BENCHMARK_SAMPLE_INTERVAL_SECONDS: ${BENCHMARK_SAMPLE_INTERVAL_SECONDS:-1}
+      BENCHMARK_SAMPLE_SECONDS: ${BENCHMARK_SAMPLE_SECONDS:-60}
+      BENCHMARK_SCENARIOS: ${BENCHMARK_SCENARIOS:-idle,read,write}
+      BENCHMARK_WARMUP_SECONDS: ${BENCHMARK_WARMUP_SECONDS:-60}
+      BENCHMARK_WRITE_MB: ${BENCHMARK_WRITE_MB:-8}
+    init: true
+    volumes:
+      - ./results:/results

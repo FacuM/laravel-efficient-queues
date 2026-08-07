@@ -1,0 +1,9 @@
+.git
+.github
+.idea
+.phpunit.cache
+.phpunit.result.cache
+.vscode
+benchmarks/results
+composer.lock
+vendor

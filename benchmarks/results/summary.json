@@ -1,0 +1,46 @@
+{
+    "metadata": {
+        "generated_at": "2026-08-07T08:05:33Z",
+        "package_revision": "working-tree",
+        "php_version": "8.4.24",
+        "laravel_version": "v12.65.0",
+        "package_version": "dev-main",
+        "fixture_mb": 64,
+        "write_mb_per_job": 8,
+        "queue_count": 64,
+        "runs": 5,
+        "warmup_seconds": 10,
+        "sample_seconds": 15,
+        "metric": "aggregate proportional set size from /proc/PID/smaps_rollup"
+    },
+    "results": [
+        {
+            "scenario": "read",
+            "concurrency": 32,
+            "official_processes": 32,
+            "cow_processes": 34,
+            "official_pss_kb": 3150119,
+            "cow_pss_kb": 231135,
+            "pss_savings_percent": 92.66,
+            "official_uss_kb": 3129708,
+            "cow_uss_kb": 126424,
+            "uss_savings_percent": 95.96,
+            "official_rss_kb": 3785604,
+            "cow_rss_kb": 3548912
+        },
+        {
+            "scenario": "read",
+            "concurrency": 64,
+            "official_processes": 64,
+            "cow_processes": 66,
+            "official_pss_kb": 6280762,
+            "cow_pss_kb": 354622,
+            "pss_savings_percent": 94.35,
+            "official_uss_kb": 6259200,
+            "cow_uss_kb": 249384,
+            "uss_savings_percent": 96.02,
+            "official_rss_kb": 7578136,
+            "cow_rss_kb": 6879372
+        }
+    ]
+}
