@@ -18,7 +18,7 @@ printf '%s\n' \
     '  "type": "project",' \
     "  \"repositories\": [{\"type\": \"path\", \"url\": \"$package_directory\", \"options\": {\"symlink\": true}}]," \
     '  "require-dev": {' \
-    '    "facum/laravel-efficient-queues": "dev-main",' \
+    '    "facum/laravel-efficient-queues": "*",' \
     "    \"orchestra/testbench\": \"$testbench_constraint\"," \
     "    \"phpunit/phpunit\": \"$phpunit_constraint\"" \
     '  },' \
