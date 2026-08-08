@@ -14,6 +14,7 @@
 
 - Docker test targets now use an init process so intentionally orphaned descendants are reaped.
 - Dashboard and CLI recognize the `connection_lost` attempt state.
+- Fault tests now require an OOM-free three-worker baseline before injecting a cgroup kill and make Redis acknowledgement loss deterministic.
 
 ## [0.1.0] - 2026-08-07
 

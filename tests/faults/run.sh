@@ -282,6 +282,12 @@ memory_event_increased() {
     [ "$current" -gt "$baseline" ]
 }
 
+capture_cgroup_memory() {
+    local service=$1
+    local destination=$2
+    compose_exec "$service" sh -lc 'cat /sys/fs/cgroup/memory.events; printf "memory.current "; cat /sys/fs/cgroup/memory.current; printf "memory.max "; cat /sys/fs/cgroup/memory.max' > "$destination"
+}
+
 archive_events() {
     local name=$1
     if [ -f "$results_directory/events.log" ]; then
@@ -514,7 +520,9 @@ run_cow_kernel_oom() {
     local master_pid baseline_oom final_oom delta_oom failed_pid
     master_pid=$(start_cow cow-oom cow-kernel-oom 3)
     wait_for "COW OOM test layout" 15 cow_layout_ready cow-oom "$master_pid" 3
+    capture_cgroup_memory cow-oom "$results_directory/cow-kernel-oom-startup-cgroup.txt"
     baseline_oom=$(memory_event_value cow-oom oom_kill)
+    assert_equal 0 "$baseline_oom" "The COW pool started without an accidental kernel OOM kill"
     enqueue_fault kernel-oom-once cow-kernel-fault
     enqueue_fault delay cow-kernel-survivor 5
     enqueue_fault success cow-kernel-sentinel
@@ -535,7 +543,7 @@ run_cow_kernel_oom() {
     final_oom=$(memory_event_value cow-oom oom_kill)
     delta_oom=$((final_oom - baseline_oom))
     assert_equal 1 "$delta_oom" "Exactly one COW process was killed by the kernel OOM killer"
-    compose_exec cow-oom sh -lc 'cat /sys/fs/cgroup/memory.events; printf "memory.current "; cat /sys/fs/cgroup/memory.current; printf "memory.max "; cat /sys/fs/cgroup/memory.max' > "$results_directory/cow-kernel-oom-cgroup.txt"
+    capture_cgroup_memory cow-oom "$results_directory/cow-kernel-oom-cgroup.txt"
     inspector cow-oom layout "$master_pid" > "$results_directory/cow-kernel-oom-layout.txt"
     compose_exec cow-oom ps -eo pid,ppid,pgid,stat,args > "$results_directory/cow-kernel-oom-processes.txt"
     archive_events cow-kernel-oom
@@ -551,7 +559,9 @@ run_official_kernel_oom() {
     local launcher_pid baseline_oom final_oom delta_oom failed_pid survivor_pid
     launcher_pid=$(start_official native-oom official-kernel-oom 3)
     wait_for "official OOM test workers" 15 native_count_is native-oom "$launcher_pid" 3
+    capture_cgroup_memory native-oom "$results_directory/official-kernel-oom-startup-cgroup.txt"
     baseline_oom=$(memory_event_value native-oom oom_kill)
+    assert_equal 0 "$baseline_oom" "The official pool started without an accidental kernel OOM kill"
     enqueue_fault kernel-oom-once official-kernel-fault
     enqueue_fault delay official-kernel-survivor 5
     enqueue_fault success official-kernel-sentinel
@@ -573,7 +583,7 @@ run_official_kernel_oom() {
     final_oom=$(memory_event_value native-oom oom_kill)
     delta_oom=$((final_oom - baseline_oom))
     assert_equal 1 "$delta_oom" "Exactly one official worker was killed by the kernel OOM killer"
-    compose_exec native-oom sh -lc 'cat /sys/fs/cgroup/memory.events; printf "memory.current "; cat /sys/fs/cgroup/memory.current; printf "memory.max "; cat /sys/fs/cgroup/memory.max' > "$results_directory/official-kernel-oom-cgroup.txt"
+    capture_cgroup_memory native-oom "$results_directory/official-kernel-oom-cgroup.txt"
     inspector native-oom layout "$launcher_pid" > "$results_directory/official-kernel-oom-layout.txt"
     compose_exec native-oom ps -eo pid,ppid,pgid,stat,args > "$results_directory/official-kernel-oom-processes.txt"
     archive_events official-kernel-oom
@@ -596,7 +606,7 @@ record_environment() {
         compose_exec redis redis-server --version
         printf 'Fault fixture MiB: %s\n' "${FAULT_FIXTURE_MB:-64}"
         printf 'Redis retry_after seconds: %s\n' "$fault_retry_after"
-        printf 'OOM cgroup limit: %s\n' "${FAULT_MEMORY_LIMIT:-384m}"
+        printf 'OOM cgroup limit: %s\n' "${FAULT_MEMORY_LIMIT:-512m}"
     } > "$results_directory/environment.txt"
 }
 

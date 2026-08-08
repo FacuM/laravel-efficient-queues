@@ -43,16 +43,16 @@ services:
   cow-oom:
     <<: *runtime
     command: ["sleep", "infinity"]
-    mem_limit: ${FAULT_MEMORY_LIMIT:-384m}
-    memswap_limit: ${FAULT_MEMORY_LIMIT:-384m}
+    mem_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    memswap_limit: ${FAULT_MEMORY_LIMIT:-512m}
     pids_limit: 128
     profiles: ["oom"]
 
   native-oom:
     <<: *runtime
     command: ["sleep", "infinity"]
-    mem_limit: ${FAULT_MEMORY_LIMIT:-384m}
-    memswap_limit: ${FAULT_MEMORY_LIMIT:-384m}
+    mem_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    memswap_limit: ${FAULT_MEMORY_LIMIT:-512m}
     pids_limit: 128
     profiles: ["oom"]
 
