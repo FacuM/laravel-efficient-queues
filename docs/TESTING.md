@@ -9,13 +9,33 @@ make test-unit
 make test-integration
 ```
 
-The host does not need PHP. `docker/Dockerfile.test` supplies PHP 8.4 and `pcntl`.
+The host does not need PHP. `docker/Dockerfile.test` supplies PHP 8.4 and `pcntl`. The Make targets use Docker's `--init` so descendants orphaned by an intentional master `SIGKILL` are collected by a real PID 1.
 
 ## Coverage
 
 Unit tests cover IPC, Linux memory parsing/group sampling, credential redaction, reflected worker options, and PHP 7.1 syntax.
 
-Integration tests cover provider/routes, dashboard authorization, real distinct child PIDs, global max jobs, release/retry in a fresh child, failure, timeout, graceful `SIGTERM`, strict socket/transaction rejection, telemetry, redaction, API, and pruning. Process tests use actual Linux forks, not mocked PCNTL calls.
+Integration tests cover provider/routes, dashboard authorization, real distinct child PIDs, global max jobs, release/retry in a fresh child, failure, timeout, repeated worker and observer kills, master death, connection-loss backoff, PHP memory exhaustion, graceful `SIGTERM`, strict socket/transaction rejection, telemetry, redaction, API, and pruning. Process tests use actual Linux forks, signals, `/proc`, and `waitpid()`, not mocked PCNTL calls.
+
+## Fault-injection matrix
+
+Run the Docker/Redis comparison against official Laravel workers:
+
+```bash
+make fault-test
+```
+
+It exercises repeated worker death, observer death, job-local `SIGKILL`, PHP OOM, complete broker-network loss, Redis `SIGKILL` during a reserved job, graceful shutdown, and a real cgroup v2 OOM kill. It asserts PID replacement, reaping, zombie absence, pool topology, exact attempt/completion counts, and queue drain for both implementations.
+
+GitHub Actions runs the complete matrix and uploads the raw fault evidence for every run, including failures.
+
+Use `FAULT_SCENARIOS` for a focused run:
+
+```bash
+FAULT_SCENARIOS=cow-kernel-oom,official-kernel-oom ./tests/faults/run.sh
+```
+
+See [Fault-Injection and Process-Consistency Validation](FAULT-INJECTION-VALIDATION.md) for the exact procedure, final results, raw artifact paths, and interpretation limits.
 
 ## Endpoint compatibility
 
@@ -23,7 +43,7 @@ Laravel 5.5 on PHP 7.1:
 
 ```bash
 docker build --build-arg PHP_VERSION=7.1 -f docker/Dockerfile.compatibility -t efficient-queues-php71 .
-docker run --rm -v "$PWD":/workspace/package -w /workspace/package \
+docker run --rm --init -v "$PWD":/workspace/package -w /workspace/package \
     efficient-queues-php71 tests/compatibility-run.sh '3.5.*' '^6.5'
 ```
 
@@ -31,11 +51,11 @@ Laravel 8 on PHP 7.4:
 
 ```bash
 docker build --build-arg PHP_VERSION=7.4 -f docker/Dockerfile.compatibility -t efficient-queues-php74 .
-docker run --rm -v "$PWD":/workspace/package -w /workspace/package \
+docker run --rm --init -v "$PWD":/workspace/package -w /workspace/package \
     efficient-queues-php74 tests/compatibility-run.sh '6.*' '^9.6'
 ```
 
-The script uses an isolated temporary Composer project. GitHub Actions covers every Laravel major/line from 5.5 through 13.
+The script uses an isolated temporary Composer project. In addition to command and option compatibility, it runs a real-fork lost-connection test and verifies bounded respawns through `max-time`. GitHub Actions covers every Laravel major/line from 5.5 through 13.
 
 ## Manual process checks
 

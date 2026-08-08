@@ -55,7 +55,7 @@ WantedBy=multi-user.target
 
 ## Containers and Kubernetes
 
-Use one master as the primary workload and an init process for unexpected orphans. Security profiles must permit fork/clone, Unix socket pairs, signals, and reads from owned `/proc` memory files.
+Use one master as the primary workload and an init process for unexpected orphans. A container PID 1 must reap adopted descendants; use Docker `--init`, Compose `init: true`, or an equivalent init. Security profiles must permit fork/clone, Unix socket pairs, signals, and reads from owned `/proc` memory files.
 
 ```yaml
 command:
@@ -71,6 +71,20 @@ command:
 ```
 
 Set `terminationGracePeriodSeconds` above package shutdown grace and expected job duration.
+
+## Queue connection loss
+
+An idle child that loses the queue connection exits as `connection_lost`. The master replaces that logical slot with independent exponential backoff, preventing an unreachable broker from causing an unbounded fork loop.
+
+| Configuration key | Default | Meaning |
+| --- | ---: | --- |
+| `process.connection_failure_backoff_seconds` | `1` | First restart delay for a slot. |
+| `process.connection_failure_backoff_max_seconds` | `30` | Maximum exponential delay. |
+| `process.connection_failure_reset_seconds` | `30` | Stable child lifetime that clears accumulated failures. |
+
+A successful job start also clears the slot's failure streak. Keep separate broker-connect and read timeouts finite. Redis `block_for=0` can block indefinitely and delay graceful signals or parent-loss checks.
+
+Connection classification comes from the installed Laravel worker. Test the exact client and driver in use: DNS failures, refused connections, half-open sockets, TLS failures, and broker restarts can surface as different exception messages.
 
 ## Deploys
 
@@ -114,7 +128,13 @@ Compare PSS, USS, and private dirty; find mutated preloaded graphs or extensions
 
 ### Jobs remain reserved after hard failure
 
-Check backend visibility/retry-after, keep job timeout shorter where required, and verify idempotency before forced retry. `SIGKILL`, OOM, and host loss cannot clean up.
+Check backend visibility/retry-after, keep the effective job/worker timeout several seconds shorter, and verify idempotency before forced retry. `SIGKILL`, OOM, and host loss cannot clean up. A job body may commit before acknowledgement fails, so a later retry can legitimately execute the body again.
+
+### One child is killed by OOM
+
+Inspect the cgroup's `memory.events`, confirm whether `oom_kill` or `oom_group_kill` increased, and verify the slot is replaced. With `memory.oom.group=0`, the kernel may select one allocating child and leave the pool alive; victim choice is still a kernel decision. With group killing enabled, expect the external supervisor to replace the complete master cgroup.
+
+Do not infer a memory benchmark from `memory.current` after an OOM. Use aggregate PSS samples for memory comparisons.
 
 ### Dashboard is stale while jobs run
 
