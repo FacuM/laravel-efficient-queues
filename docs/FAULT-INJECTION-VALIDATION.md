@@ -4,7 +4,7 @@
 
 The complete fault-injection run passed on 2026-08-08. The tested Efficient Queues pool recovered its configured concurrency after worker `SIGKILL`, PHP memory exhaustion, a real Linux cgroup OOM kill, observer death, complete broker-network isolation, and a Redis process crash. Every terminated direct child was reaped, every replacement used a new PID, no inspected process tree contained a zombie, and unrelated jobs continued normally.
 
-The official Laravel comparison preserved queue correctness in the job-failure and OOM cases, but it did not replace a terminated `queue:work` process. Its three-process pool therefore remained at two workers until an external process manager restarted it. This is expected: Laravel documents `queue:work` as a worker, not a process supervisor, and instructs production users to run it under a process monitor.
+The official Laravel comparison preserved queue correctness in the job-failure, broker-loss, and OOM cases, but it did not replace a terminated `queue:work` process. A single worker death reduced its three-process pool to two. Complete Redis loss made all three workers exit, and processing resumed only after the harness simulated an external process-manager restart. This is expected: Laravel documents `queue:work` as a worker, not a process supervisor, and instructs production users to run it under a process monitor.
 
 This report records a finite, reproducible fault matrix. It does not claim to prove correctness for every kernel, queue driver, PHP extension, or failure ordering.
 
@@ -18,7 +18,7 @@ This report records a finite, reproducible fault matrix. It does not claim to pr
 | Job exhausts its PHP `memory_limit` | Fatal error stayed in one child; retry used a new PID; restored 3 slots | Retry used another PID; remained at 2 workers | Sentinel completed; queue drained. |
 | Kernel cgroup OOM killer removes the allocating PID | Master, observer, and other workers survived; job retried once; restored 3 slots | Two other workers survived; job retried once; remained at 2 workers | Unrelated delay job and sentinel each ran exactly once; queue drained. |
 | Runtime loses every route to Redis | Master stayed alive; bounded exponential respawns; automatic recovery to 3 slots | Workers started without a route exited; service stayed down after the route returned | Official processing resumed after a manual/external restart. |
-| Redis receives `SIGKILL` during an attempt | Workers reconnected after Redis returned; restored 3 slots | All 3 workers reconnected after Redis returned | AOF preserved the reserved job. Its body completed twice because acknowledgement was lost: valid at-least-once delivery. |
+| Redis receives `SIGKILL` during an attempt | Reaped connection-lost workers and automatically restored 3 slots after Redis returned | All 3 original workers exited; an external replacement restored 3 workers | AOF preserved the reserved job. Its body completed twice because acknowledgement was lost: valid at-least-once delivery. |
 | Master receives `SIGKILL` | Workers detect parent change, observer detects IPC EOF, and an init/system reaper collects them | Not applicable | No child reserves another job after detecting parent loss. |
 | Graceful master `SIGTERM` | No master, worker, observer, orphan, or zombie remained | Launcher terminated and reaped its workers | Bounded drain completed. |
 
@@ -27,8 +27,8 @@ This report records a finite, reproducible fault matrix. It does not claim to pr
 The final Docker harness recorded:
 
 ```text
-UTC timestamp: 2026-08-08T00:27:57Z
-Repository base revision: 207ebd06a935 plus the working-tree changes described here
+UTC timestamp: 2026-08-08T00:45:52Z
+Repository revision: 1a71e3f42258 plus the deterministic harness changes described here
 Host kernel: Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
 Docker server: 28.5.1
 Docker cgroup driver: systemd
@@ -107,6 +107,9 @@ cat tests/faults/results/cow-kernel-oom-cgroup.txt
 cat tests/faults/results/official-kernel-oom-cgroup.txt
 cat tests/faults/results/cow-kernel-oom-events.log
 cat tests/faults/results/official-kernel-oom-events.log
+cat tests/faults/results/official-redis-crash-initial-layout.txt
+cat tests/faults/results/official-redis-crash-restarted-layout.txt
+cat tests/faults/results/official-redis-crash-after-exit-processes.txt
 ```
 
 The process inspector can be used during a retained manual run:
@@ -137,7 +140,7 @@ master 42
 killed workers 46, 47, 48
 three slots restored after every kill
 final COW runtime layout:
-parent=42 alive=yes workers=1139 1140 1212 observers=766 other= zombies=
+parent=42 alive=yes workers=1134 1135 1216 observers=775 other= zombies=
 ```
 
 The official comparison started three workers, killed one, confirmed disappearance and absence of zombies, then waited an additional two seconds. It still had two workers. This is the main supervision difference: Efficient Queues replaces a slot internally; official `queue:work` expects Supervisor, systemd, Kubernetes, or another process monitor to replace the process.
@@ -150,7 +153,7 @@ The official comparison started three workers, killed one, confirmed disappearan
 4. Confirm one different observer PID appears.
 5. Confirm all three worker slots remain present and no child is a zombie.
 
-The observer changed from PID 45 to PID 766. Queue execution continued. Observer downtime may drop telemetry events by design, but it cannot acknowledge, release, reserve, or fail a job.
+The observer changed from PID 45 to PID 775. Queue execution continued. Observer downtime may drop telemetry events by design, but it cannot acknowledge, release, reserve, or fail a job.
 
 ### 3. Job-local `SIGKILL`
 
@@ -160,7 +163,7 @@ The observer changed from PID 45 to PID 766. Queue execution continued. Observer
 4. Confirm attempt 2 finishes in another PID.
 5. Confirm the first PID disappeared, the sentinel finished, the queue drained, and the COW pool returned to three slots.
 
-Efficient Queues retried PID 241 in PID 541. The official comparison retried PID 1471 in PID 1472. Both preserved the job and sentinel. Efficient Queues restored three slots; the official pool retained two surviving workers.
+Efficient Queues retried PID 241 in PID 871. The official comparison retried PID 1477 in PID 1476. Both preserved the job and sentinel. Efficient Queues restored three slots; the official pool retained two surviving workers.
 
 ### 4. PHP memory exhaustion
 
@@ -171,7 +174,7 @@ Efficient Queues retried PID 241 in PID 541. The official comparison retried PID
 5. Confirm the failed PID disappears and attempt 2 uses another PID.
 6. Confirm the sentinel, queue drain, pool size, and zombie invariants.
 
-Efficient Queues retried PID 876 in PID 880, kept the master and unrelated workers alive, and restored three slots. Official Laravel also retried the job in a surviving worker, but its pool remained at two workers.
+Efficient Queues retried PID 874 in PID 961, kept the master and unrelated workers alive, and restored three slots. Official Laravel retried PID 1618 in PID 1617, but its pool remained at two workers.
 
 This validates PHP's process-local memory failure. It is distinct from a kernel OOM kill: PHP can run shutdown handlers for the former, while `SIGKILL` permits no cleanup for the latter.
 
@@ -196,13 +199,15 @@ Compatibility coverage also executes a deterministic lost-connection exception u
 
 1. Enqueue a 5-second delay job and wait until its body starts.
 2. After one second, send `SIGKILL` to the Redis container.
-3. Leave Redis down for five seconds, then recreate it with the same AOF volume.
-4. Wait for Redis health, job recovery, pool recovery, a new sentinel, and an empty queue.
-5. Count body starts and finishes.
+3. Keep Redis unavailable until attempt 1 records body completion and its queue acknowledgement fails.
+4. For Efficient Queues, wait until the failed child PID disappears. For official Laravel, wait until all three original workers and their launcher disappear.
+5. Recreate Redis with the same AOF volume.
+6. Let the COW master restore its own slots; simulate the documented external process manager by starting three replacement official workers.
+7. Wait up to `retry_after + 20` seconds for retry completion, then verify pool topology, zombie absence, queue drain, and exact event counts.
 
-Predis reported a transient read failure. Both Efficient Queues and official Laravel reconnected after Redis returned without replacing those particular workers. The AOF retained the reserved job.
+The original fixed five-second outage was a scheduling race: Redis restart and job completion could occur in either order. The deterministic version holds Redis down until the failed acknowledgement and process exits are observable. Predis reported read, DNS, and connection failures. Efficient Queues reaped the affected disposable children and restored three slots after Redis returned. All three official `queue:work` processes exited; the harness confirmed their PIDs disappeared, then simulated an external supervisor and restored three workers. The AOF retained the reserved job.
 
-The body finished once while Redis was unavailable, so its acknowledgement could not be persisted. After `retry_after`, the same job body ran and finished again. Both implementations therefore recorded two starts and two body completions. This is correct at-least-once behavior and demonstrates why jobs must be idempotent. No implementation can infer that an external side effect committed when the queue acknowledgement did not.
+Efficient Queues ran attempt 1 in PID 1127 and retry 2 in PID 1138. Official Laravel ran attempt 1 in PID 2059 and retry 2, after external replacement, in PID 3102. The body finished once while Redis was unavailable, so its acknowledgement could not be persisted. After `retry_after`, the same job body ran and finished again. Both implementations therefore recorded two starts and two body completions. This is correct at-least-once behavior and demonstrates why jobs must be idempotent. No implementation can infer that an external side effect committed when the queue acknowledgement did not.
 
 ### 7. Real Linux cgroup OOM kill
 
@@ -221,12 +226,13 @@ Efficient Queues recorded:
 oom 1
 oom_kill 1
 oom_group_kill 0
+memory.current 117489664
 memory.max 402653184
 
-fault:    PID 31 started attempt 1; PID 33 finished attempt 2
+fault:    PID 31 started attempt 1; PID 98 finished attempt 2
 survivor: PID 90 started once and finished once
 sentinel: PID 32 started once and finished once
-layout:   parent=18 alive=yes workers=97 98 99 observers=30 other= zombies=
+layout:   parent=18 alive=yes workers=33 97 99 observers=30 other= zombies=
 ```
 
 Official Laravel recorded the same queue-level counts and exactly one kernel kill:
@@ -235,12 +241,13 @@ Official Laravel recorded the same queue-level counts and exactly one kernel kil
 oom 1
 oom_kill 1
 oom_group_kill 0
+memory.current 204935168
 memory.max 402653184
 
-fault:    PID 21 started attempt 1; PID 20 finished attempt 2
-survivor: PID 20 started once and finished once
-sentinel: PID 22 started once and finished once
-layout:   parent=18 alive=yes workers= observers= other=20 22 zombies=
+fault:    PID 20 started attempt 1; PID 22 finished attempt 2
+survivor: PID 22 started once and finished once
+sentinel: PID 21 started once and finished once
+layout:   parent=18 alive=yes workers= observers= other=21 22 zombies=
 ```
 
 Both implementations kept unrelated work consistent and retried the killed job exactly once. Efficient Queues returned to three slots. The official launcher retained the two processes the kernel had not killed.
@@ -261,6 +268,20 @@ The kernel chooses an OOM victim; process-local survival is not guaranteed if `m
 The test passed when run under a real init/reaper. This environmental condition matters: after an uncatchable parent death, descendants are adopted by PID 1. A process cannot reap itself, so a container whose PID 1 never calls `waitpid()` can retain a correctly terminated orphan as a zombie. The repository's Docker test commands use `--init`, the fault Compose services use `init: true`, and production container deployments must do the same or use an equivalent init. Supervisor and systemd examples use process-group termination as an additional safeguard.
 
 The harness separately sent graceful `SIGTERM` to the live COW master, waited for its bounded drain, and asserted that `pgrep -f '^efficient-queue:'` returned nothing. No master, observer, worker, orphan, or zombie remained.
+
+## Harness hardening discovered by CI
+
+The fault harness itself was validated as a system under test rather than assumed correct:
+
+1. The first complete local matrix passed with a fixed five-second Redis outage.
+2. The initial [push workflow](https://github.com/FacuM/laravel-efficient-queues/actions/runs/31230541204) and [pull-request workflow](https://github.com/FacuM/laravel-efficient-queues/actions/runs/31230577903) independently failed the same official-Laravel assertion after 20 seconds.
+3. Both retained artifacts contained exactly one `started` and one `finished` event for the affected job. Every official worker log contained a Redis connection failure, and no retry worker remained alive.
+4. Inspection showed that the harness restarted Redis at nearly the same instant that the five-second job returned. Local scheduling let the acknowledgement race succeed often enough for workers to remain; CI scheduling made the acknowledgement fail and all official workers exit.
+5. The scenario was made deterministic by keeping Redis down until body completion and process disappearance. The recovery deadline is now derived from `retry_after`, and the official comparison explicitly simulates the external supervisor Laravel requires.
+6. `FAULT_SCENARIOS=official-redis-crash` then passed in isolation. `FAULT_SCENARIOS=cow-runtime` passed separately, including the equivalent failed-acknowledgement path.
+7. The final complete local matrix passed every scenario, including both real cgroup OOM runs.
+
+This correction strengthened the comparison instead of extending a flaky timeout: the test now proves which component performs process replacement and retains the failed CI evidence for audit.
 
 ## Automated suite results
 

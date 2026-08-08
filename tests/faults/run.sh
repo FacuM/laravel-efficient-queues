@@ -11,6 +11,7 @@ compose=(docker compose --project-name "$project_name" --file "$compose_file")
 assertion_log="$results_directory/assertions.log"
 runtime_disconnected=0
 fault_scenarios=${FAULT_SCENARIOS:-all}
+fault_retry_after=${FAULT_RETRY_AFTER:-10}
 
 mkdir -p "$results_directory"
 find "$results_directory" -maxdepth 1 -type f ! -name .gitkeep -delete
@@ -28,6 +29,12 @@ fail() {
 pass() {
     record "PASS | $1"
 }
+
+if ! [[ "$fault_retry_after" =~ ^[1-9][0-9]*$ ]]; then
+    fail "FAULT_RETRY_AFTER must be a positive integer."
+fi
+
+fault_retry_timeout=$((fault_retry_after + 20))
 
 cleanup() {
     if [ "$runtime_disconnected" -eq 1 ]; then
@@ -368,14 +375,17 @@ run_cow_runtime_faults() {
 
     enqueue_fault delay cow-redis-crash 5
     wait_for "broker-crash job start" 10 event_exists cow-redis-crash started 1
+    local redis_fault_pid
+    redis_fault_pid=$(event_pid cow-redis-crash started 1)
     sleep 1
     local redis_container
     redis_container=$("${compose[@]}" ps -q redis)
     docker kill --signal KILL "$redis_container" >/dev/null
-    sleep 5
+    wait_for "first COW job-body completion while Redis is unavailable" 10 event_exists cow-redis-crash finished 1
+    wait_for "COW worker exit after its Redis acknowledgement failed" "$fault_retry_timeout" process_absent runtime "$redis_fault_pid"
     "${compose[@]}" up -d redis >/dev/null
     wait_for "Redis restart" 15 redis_is_healthy
-    wait_for "reserved job recovery after Redis crash" 30 event_exists cow-redis-crash finished 2
+    wait_for "reserved job recovery after Redis crash" "$fault_retry_timeout" event_exists cow-redis-crash finished 2
     wait_for "COW slot restoration after Redis crash" 15 cow_layout_ready runtime "$master_pid" 3
     enqueue_fault success cow-after-redis-crash
     wait_for "post-Redis-crash sentinel" 12 event_exists cow-after-redis-crash finished 1
@@ -459,25 +469,40 @@ run_official_network_loss() {
 run_official_redis_crash() {
     record "SCENARIO | Official worker Redis SIGKILL during a job"
     reset_fault_state
-    local launcher_pid redis_container
+    local launcher_pid redis_container redis_fault_pid original_worker_pid original_worker_pids
     launcher_pid=$(start_official runtime official-redis-crash 3)
     wait_for "three official workers before Redis crash" 12 native_count_is runtime "$launcher_pid" 3
+    original_worker_pids=$(inspector runtime other-pids "$launcher_pid")
+    inspector runtime layout "$launcher_pid" > "$results_directory/official-redis-crash-initial-layout.txt"
+    record "OBSERVATION | Official Redis-crash launcher PID $launcher_pid; original workers $original_worker_pids."
     enqueue_fault delay official-redis-crash-job 5
     wait_for "official broker-crash job start" 10 event_exists official-redis-crash-job started 1
+    redis_fault_pid=$(event_pid official-redis-crash-job started 1)
     sleep 1
     redis_container=$("${compose[@]}" ps -q redis)
     docker kill --signal KILL "$redis_container" >/dev/null
-    sleep 5
+    wait_for "first official job-body completion while Redis is unavailable" 10 event_exists official-redis-crash-job finished 1
+    wait_for "all official workers exiting after Redis loss" "$fault_retry_timeout" native_count_is runtime "$launcher_pid" 0
+    wait_for "official launcher exit after Redis loss" 15 process_absent runtime "$launcher_pid"
+    for original_worker_pid in $original_worker_pids; do
+        wait_for "original official worker $original_worker_pid disappearance" 3 process_absent runtime "$original_worker_pid"
+    done
+    process_absent runtime "$redis_fault_pid" || fail "The official job worker survived its failed Redis acknowledgement."
+    compose_exec runtime ps -eo pid,ppid,pgid,stat,args > "$results_directory/official-redis-crash-after-exit-processes.txt"
+    pass "Official queue:work required an external process-manager restart after the Redis crash."
     "${compose[@]}" up -d redis >/dev/null
     wait_for "Redis restart for official workers" 15 redis_is_healthy
-    wait_for "official reserved job retry after Redis restart" 20 event_exists official-redis-crash-job finished 2
-    process_alive runtime "$launcher_pid" || fail "The official launcher died during the Redis crash."
-    assert_equal 3 "$(native_worker_count runtime "$launcher_pid")" "Official workers reconnected after the transient Redis read failure"
+    launcher_pid=$(start_official runtime official-redis-crash-restarted 3)
+    wait_for "three externally restarted official workers" 12 native_count_is runtime "$launcher_pid" 3
+    inspector runtime layout "$launcher_pid" > "$results_directory/official-redis-crash-restarted-layout.txt"
+    record "OBSERVATION | External replacement launcher PID $launcher_pid; workers $(inspector runtime other-pids "$launcher_pid")."
+    wait_for "official reserved job retry after Redis restart" "$fault_retry_timeout" event_exists official-redis-crash-job finished 2
+    assert_equal 3 "$(native_worker_count runtime "$launcher_pid")" "External process-manager replacement restored three official workers"
     wait_for "zombie-free official Redis recovery" 3 no_child_zombies runtime "$launcher_pid"
     wait_for "official Redis queue drain" 10 queue_is_empty
     assert_equal 2 "$(event_count official-redis-crash-job started)" "Official Laravel also retained the reserved Redis job for one retry"
     assert_equal 2 "$(event_count official-redis-crash-job finished)" "Official Laravel also exposed one at-least-once duplicate completion"
-    pass "Official queue:work recovered automatically from this transient Redis socket failure."
+    pass "Official queue:work preserved the job, and external process-manager replacement restored processing."
     archive_events official-redis-crash
     stop_official runtime "$launcher_pid"
 }
@@ -570,7 +595,7 @@ record_environment() {
         compose_exec runtime php artisan --version
         compose_exec redis redis-server --version
         printf 'Fault fixture MiB: %s\n' "${FAULT_FIXTURE_MB:-64}"
-        printf 'Redis retry_after seconds: %s\n' "${FAULT_RETRY_AFTER:-10}"
+        printf 'Redis retry_after seconds: %s\n' "$fault_retry_after"
         printf 'OOM cgroup limit: %s\n' "${FAULT_MEMORY_LIMIT:-384m}"
     } > "$results_directory/environment.txt"
 }
