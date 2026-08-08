@@ -29,6 +29,7 @@ class CowMaster
     private $slots = array();
     private $generations = array();
     private $nextSpawnAt = array();
+    private $connectionFailures = array();
     private $observer;
     private $observerRestartAt = 0;
     private $restartBaseline;
@@ -179,6 +180,8 @@ class CowMaster
             'started' => false,
             'finished' => false,
             'empty' => false,
+            'connection_lost' => false,
+            'spawned_at' => microtime(true),
             'run_id' => null,
         );
 
@@ -286,6 +289,7 @@ class CowMaster
                     $slot['started'] = true;
                     $slot['run_id'] = isset($event['payload']['run_id']) ? $event['payload']['run_id'] : null;
                     $this->jobsStarted++;
+                    $this->connectionFailures[$slot['slot']] = 0;
                     $this->emptySlots = array();
                     $this->emptySince = null;
                 }
@@ -298,6 +302,13 @@ class CowMaster
                 $this->report($event['type'], $event['payload']);
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty'] = true;
+            } elseif ($event['type'] === 'worker_connection_lost') {
+                if (!$this->shutdownRequested) {
+                    $slot['connection_lost'] = true;
+                    $this->report('warning', array(
+                        'message' => 'Worker slot ' . $slot['slot'] . ' lost its queue connection and will be replaced with backoff.',
+                    ));
+                }
             } elseif ($event['type'] === 'worker_exception' || $event['type'] === 'worker_fatal') {
                 $this->report('error', $event['payload']);
             }
@@ -363,7 +374,14 @@ class CowMaster
         $slot = $this->slots[$pid];
         $exitCode = pcntl_wifexited($status) ? pcntl_wexitstatus($status) : null;
         $exitSignal = pcntl_wifsignaled($status) ? pcntl_wtermsig($status) : null;
-        $state = $slot['finished'] ? 'completed' : ($slot['started'] ? 'crashed' : 'exited');
+        $connectionLost = !$this->shutdownRequested &&
+            ($slot['connection_lost'] || $exitCode === WorkerChildRunner::EXIT_CONNECTION_LOST);
+        if ($connectionLost && (microtime(true) - $slot['spawned_at']) >= $this->connectionFailureResetSeconds()) {
+            $this->connectionFailures[$slot['slot']] = 0;
+        }
+        $state = $connectionLost
+            ? 'connection_lost'
+            : ($slot['finished'] ? 'completed' : ($slot['started'] ? 'crashed' : 'exited'));
 
         if ($this->options->bool('stop_when_empty') && !$slot['started'] && $exitCode === 0) {
             $this->emptySlots[$slot['slot']] = $slot['generation'];
@@ -376,7 +394,7 @@ class CowMaster
                 'worker_id' => $slot['worker_id'],
                 'slot' => $slot['slot'],
                 'run_id' => $slot['run_id'],
-                'status' => $exitSignal === SIGALRM ? 'timed_out' : 'crashed',
+                'status' => $connectionLost ? 'connection_lost' : ($exitSignal === SIGALRM ? 'timed_out' : 'crashed'),
                 'exception_class' => null,
                 'exception_message' => $exitSignal ? 'Worker terminated by signal ' . $exitSignal . '.' : 'Worker exited before a terminal job event.',
             )));
@@ -384,7 +402,11 @@ class CowMaster
 
         $slot['channel']->close();
         unset($this->slots[$pid]);
-        $this->nextSpawnAt[$slot['slot']] = microtime(true) + max(0, $this->options->integer('rest'));
+        $restartDelay = max(0, $this->options->integer('rest'));
+        if ($connectionLost) {
+            $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['slot']));
+        }
+        $this->nextSpawnAt[$slot['slot']] = microtime(true) + $restartDelay;
         $this->forward($this->event('worker_exited', array(
             'master_id' => $this->masterId,
             'worker_id' => $slot['worker_id'],
@@ -693,6 +715,30 @@ class CowMaster
     private function observerRestartDelay()
     {
         return max(0.1, (float) $this->application['config']->get('efficient-queues.process.observer_restart_delay_seconds', 1));
+    }
+
+    private function connectionFailureBackoff($slot)
+    {
+        $failures = isset($this->connectionFailures[$slot]) ? $this->connectionFailures[$slot] + 1 : 1;
+        $this->connectionFailures[$slot] = $failures;
+        $base = max(0.1, (float) $this->application['config']->get(
+            'efficient-queues.process.connection_failure_backoff_seconds',
+            1
+        ));
+        $maximum = max($base, (float) $this->application['config']->get(
+            'efficient-queues.process.connection_failure_backoff_max_seconds',
+            30
+        ));
+
+        return min($maximum, $base * pow(2, min(10, $failures - 1)));
+    }
+
+    private function connectionFailureResetSeconds()
+    {
+        return max(1, (int) $this->application['config']->get(
+            'efficient-queues.process.connection_failure_reset_seconds',
+            30
+        ));
     }
 
     private function masterMustEnforceEmptyDuration()

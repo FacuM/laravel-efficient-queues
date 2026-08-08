@@ -89,7 +89,7 @@ class CowWorkCommand extends Command
             ));
         } elseif ($type === 'job_finished' || $type === 'job_failed') {
             $status = isset($payload['status']) ? strtoupper($payload['status']) : strtoupper($type);
-            $color = in_array(strtolower($status), array('failed', 'crashed', 'timed_out', 'exception'), true) ? 'red' : 'green';
+            $color = in_array(strtolower($status), array('failed', 'crashed', 'timed_out', 'exception', 'connection_lost'), true) ? 'red' : 'green';
             $this->line(sprintf(
                 '<fg=' . $color . '>%s</> %s (%s ms)',
                 $status,

@@ -4,6 +4,7 @@ namespace App\Providers;
 
 use App\Benchmark\SharedFixture;
 use App\Console\Commands\EnqueueBenchmarkJobs;
+use App\Console\Commands\EnqueueFaultJob;
 use Illuminate\Support\ServiceProvider;
 
 class BenchmarkServiceProvider extends ServiceProvider
@@ -20,7 +21,7 @@ class BenchmarkServiceProvider extends ServiceProvider
     public function boot(): void
     {
         if ($this->app->runningInConsole()) {
-            $this->commands([EnqueueBenchmarkJobs::class]);
+            $this->commands([EnqueueBenchmarkJobs::class, EnqueueFaultJob::class]);
         }
     }
 }

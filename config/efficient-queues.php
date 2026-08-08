@@ -21,6 +21,9 @@ return array(
     'process' => array(
         'shutdown_grace_seconds' => 90,
         'observer_restart_delay_seconds' => 1,
+        'connection_failure_backoff_seconds' => 1,
+        'connection_failure_backoff_max_seconds' => 30,
+        'connection_failure_reset_seconds' => 30,
         'memory_sample_interval_seconds' => 2,
         'event_max_bytes' => 16384,
     ),

@@ -32,8 +32,27 @@ jobs:
       - name: Run unit and integration tests
         run: vendor/bin/phpunit --colors=always
 
-      - name: Lint benchmark shell scripts
-        run: bash -n benchmarks/run.sh benchmarks/scripts/launch-official.sh benchmarks/scripts/run-inside-container.sh
+      - name: Lint operational shell scripts
+        run: bash -n benchmarks/run.sh benchmarks/scripts/launch-official.sh benchmarks/scripts/run-inside-container.sh tests/faults/process-inspector.sh tests/faults/run.sh
+
+  fault-injection:
+    name: Redis, process, and cgroup fault injection
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Run the complete fault matrix
+        run: tests/faults/run.sh
+
+      - name: Preserve raw fault evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fault-injection-results
+          path: tests/faults/results/
+          if-no-files-found: warn
+          retention-days: 14
 
   compatibility:
     name: Laravel ${{ matrix.laravel }} on PHP ${{ matrix.php }}

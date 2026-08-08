@@ -6,3 +6,5 @@
 /.env
 /composer.lock
 /benchmarks/results/local-*
+/tests/faults/results/*
+!/tests/faults/results/.gitkeep

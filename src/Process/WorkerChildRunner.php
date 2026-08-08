@@ -15,6 +15,8 @@ use Illuminate\Queue\Events\JobProcessing;
 
 class WorkerChildRunner
 {
+    const EXIT_CONNECTION_LOST = 75;
+
     private $application;
     private $optionsFactory;
 
@@ -39,14 +41,26 @@ class WorkerChildRunner
             'exception_class' => null,
             'exception_message' => null,
             'pending_status' => null,
+            'connection_lost_reported' => false,
         );
 
         $this->registerFatalReporter($channel, $masterId, $slot, $state);
+        $worker = null;
 
         try {
             $worker = $this->application->make('queue.worker');
             $events = $this->application->make('events');
-            $this->listenForJobEvents($events, $worker, $channel, $masterId, $slot, $commandOptions, $state);
+            $parentPid = posix_getppid();
+            $this->listenForJobEvents(
+                $events,
+                $worker,
+                $channel,
+                $masterId,
+                $slot,
+                $commandOptions,
+                $state,
+                $parentPid
+            );
 
             $channel->send('worker_ready', array(
                 'master_id' => $masterId,
@@ -73,6 +87,15 @@ class WorkerChildRunner
 
             $this->finishPendingException($channel, $state);
 
+            $connectionLost = $this->reportConnectionLostIfNeeded(
+                $worker,
+                $channel,
+                $masterId,
+                $slot,
+                $commandOptions,
+                $state
+            );
+
             if (!$state['started']) {
                 $channel->send('worker_empty', array(
                     'master_id' => $masterId,
@@ -80,7 +103,9 @@ class WorkerChildRunner
                 ));
             }
 
-            $exitStatus = is_int($status) ? $status : 0;
+            $exitStatus = $connectionLost
+                ? self::EXIT_CONNECTION_LOST
+                : (is_int($status) ? $status : 0);
             $channel->send('worker_stopping', array(
                 'master_id' => $masterId,
                 'slot' => $slot,
@@ -90,6 +115,18 @@ class WorkerChildRunner
 
             return $exitStatus;
         } catch (\Throwable $exception) {
+            if ($worker && $this->reportConnectionLostIfNeeded(
+                $worker,
+                $channel,
+                $masterId,
+                $slot,
+                $commandOptions,
+                $state
+            )) {
+                $this->finishPendingException($channel, $state);
+                $this->report($exception);
+                return self::EXIT_CONNECTION_LOST;
+            }
             $channel->send('worker_exception', array(
                 'master_id' => $masterId,
                 'slot' => $slot,
@@ -101,8 +138,39 @@ class WorkerChildRunner
         }
     }
 
-    private function listenForJobEvents($events, $worker, IpcChannel $channel, $masterId, $slot, CommandOptions $options, array &$state)
+    private function listenForJobEvents($events, $worker, IpcChannel $channel, $masterId, $slot, CommandOptions $options, array &$state, $parentPid)
     {
+        $loopingEvent = 'Illuminate\\Queue\\Events\\Looping';
+        if (class_exists($loopingEvent)) {
+            $events->listen($loopingEvent, function () use ($worker, $parentPid) {
+                if (posix_getppid() !== $parentPid) {
+                    $worker->shouldQuit = true;
+                    return false;
+                }
+            });
+        }
+
+        $workerStoppingEvent = 'Illuminate\\Queue\\Events\\WorkerStopping';
+        if (class_exists($workerStoppingEvent)) {
+            $events->listen($workerStoppingEvent, function () use (
+                $worker,
+                $channel,
+                $masterId,
+                $slot,
+                $options,
+                &$state
+            ) {
+                $this->reportConnectionLostIfNeeded(
+                    $worker,
+                    $channel,
+                    $masterId,
+                    $slot,
+                    $options,
+                    $state
+                );
+            });
+        }
+
         $events->listen(JobProcessing::class, function ($event) use ($channel, $masterId, $slot, $options, &$state) {
             $state['started'] = true;
             $state['started_at'] = microtime(true);
@@ -213,6 +281,45 @@ class WorkerChildRunner
         return 'processed';
     }
 
+    private function workerLostConnection($worker, array $state)
+    {
+        if (property_exists($worker, 'lostConnection')) {
+            return (bool) $worker->lostConnection;
+        }
+
+        return !$state['started'] && property_exists($worker, 'shouldQuit') && (bool) $worker->shouldQuit;
+    }
+
+    private function reportConnectionLost(IpcChannel $channel, $masterId, $slot, CommandOptions $commandOptions)
+    {
+        $channel->send('worker_connection_lost', array(
+            'master_id' => $masterId,
+            'slot' => $slot,
+            'connection' => $commandOptions->get('connection'),
+        ));
+    }
+
+    private function reportConnectionLostIfNeeded(
+        $worker,
+        IpcChannel $channel,
+        $masterId,
+        $slot,
+        CommandOptions $commandOptions,
+        array &$state
+    ) {
+        if ($state['connection_lost_reported']) {
+            return true;
+        }
+        if (!$this->workerLostConnection($worker, $state)) {
+            return false;
+        }
+
+        $state['connection_lost_reported'] = true;
+        $this->reportConnectionLost($channel, $masterId, $slot, $commandOptions);
+
+        return true;
+    }
+
     private function duration($startedAt)
     {
         return $startedAt ? (int) round((microtime(true) - $startedAt) * 1000) : null;
@@ -254,8 +361,14 @@ class WorkerChildRunner
 
     private function report($exception)
     {
-        if ($this->application->bound('Illuminate\\Contracts\\Debug\\ExceptionHandler')) {
+        if (!$this->application->bound('Illuminate\\Contracts\\Debug\\ExceptionHandler')) {
+            return;
+        }
+
+        try {
             $this->application->make('Illuminate\\Contracts\\Debug\\ExceptionHandler')->report($exception);
+        } catch (\Throwable $reportingException) {
+            error_log('Efficient Queues could not report a child exception.');
         }
     }
 

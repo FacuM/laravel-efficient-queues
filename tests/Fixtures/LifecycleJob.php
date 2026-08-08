@@ -44,5 +44,32 @@ class LifecycleJob implements ShouldQueue
         if ($this->mode === 'slow') {
             sleep(max(1, (int) $this->seconds));
         }
+
+        if ($this->mode === 'sigkill-once' && $this->claimFailureMarker('sigkill')) {
+            posix_kill(getmypid(), SIGKILL);
+            sleep(30);
+        }
+
+        if ($this->mode === 'php-oom-once' && $this->claimFailureMarker('php-oom')) {
+            $limit = memory_get_usage(true) + (16 * 1024 * 1024);
+            ini_set('memory_limit', (string) $limit);
+            $chunks = array();
+            while (true) {
+                $chunks[] = str_repeat('M', 4 * 1024 * 1024);
+            }
+        }
+    }
+
+    private function claimFailureMarker($suffix)
+    {
+        $handle = @fopen($this->outputPath . '.' . $suffix . '.marker', 'x');
+        if ($handle === false) {
+            return false;
+        }
+
+        fwrite($handle, (string) getmypid());
+        fclose($handle);
+
+        return true;
     }
 }
