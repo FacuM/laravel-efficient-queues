@@ -31,7 +31,7 @@
         .scroll { overflow-x:auto; }
         .badge { border:1px solid var(--line); border-radius:999px; display:inline-flex; font-size:11px; font-weight:700; padding:3px 8px; text-transform:uppercase; }
         .badge.running,.badge.processed,.badge.completed { border-color:rgba(52,211,153,.35); color:var(--green); }
-        .badge.failed,.badge.crashed,.badge.timed_out { border-color:rgba(251,113,133,.35); color:var(--red); }
+        .badge.failed,.badge.crashed,.badge.timed_out,.badge.connection_lost { border-color:rgba(251,113,133,.35); color:var(--red); }
         .badge.released,.badge.exception,.badge.booting { border-color:rgba(251,191,36,.35); color:var(--yellow); }
         .badge.idle,.badge.stopping,.badge.exited { color:var(--muted); }
         .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }

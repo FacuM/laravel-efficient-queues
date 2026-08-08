@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Bounded per-slot recovery for queue connection loss, including Laravel 5.x worker-stop compatibility.
+- Parent-loss guards so workers stop before another reservation after an unexpected master death.
+- Real-fork tests for repeated worker/observer death, master death, PHP OOM, and connection loss.
+- Reproducible Docker fault matrix covering network isolation, Redis crash, and cgroup OOM against official Laravel workers.
+- Step-by-step fault-injection and process-consistency validation report.
+
+### Changed
+
+- Docker test targets now use an init process so intentionally orphaned descendants are reaped.
+- Dashboard and CLI recognize the `connection_lost` attempt state.
+- Fault tests now require an OOM-free three-worker baseline before injecting a cgroup kill and make Redis acknowledgement loss deterministic.
+
 ## [0.1.0] - 2026-08-07
 
 ### Added

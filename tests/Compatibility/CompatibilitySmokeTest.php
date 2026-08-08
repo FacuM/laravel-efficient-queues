@@ -6,6 +6,42 @@ use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
 use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\EfficientQueuesServiceProvider;
 use Orchestra\Testbench\TestCase;
+use RuntimeException;
+
+class CompatibilityDisconnectingQueueConnector
+{
+    public function connect(array $config)
+    {
+        return new CompatibilityDisconnectingQueue();
+    }
+}
+
+class CompatibilityDisconnectingQueue
+{
+    private $connectionName;
+
+    public function setContainer($container)
+    {
+        return $this;
+    }
+
+    public function setConnectionName($name)
+    {
+        $this->connectionName = $name;
+
+        return $this;
+    }
+
+    public function getConnectionName()
+    {
+        return $this->connectionName;
+    }
+
+    public function pop($queue = null, $index = 0)
+    {
+        throw new RuntimeException('MySQL server has gone away');
+    }
+}
 
 class CompatibilitySmokeTest extends TestCase
 {
@@ -42,5 +78,39 @@ class CompatibilitySmokeTest extends TestCase
         $this->assertSame(96, $native->memory);
         $this->assertSame(15, $native->timeout);
         $this->assertSame(3, $native->maxTries);
+    }
+
+    public function testLostQueueConnectionUsesBoundedRestartsAcrossLaravelVersions()
+    {
+        $this->app['queue']->addConnector('disconnecting', function () {
+            return new CompatibilityDisconnectingQueueConnector();
+        });
+        $this->app['config']->set('queue.connections.disconnecting', array(
+            'driver' => 'disconnecting',
+            'queue' => 'default',
+        ));
+        $this->app['config']->set('efficient-queues.process.connection_failure_backoff_seconds', 0.1);
+        $this->app['config']->set('efficient-queues.process.connection_failure_backoff_max_seconds', 0.5);
+
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $startedAt = microtime(true);
+        $status = $kernel->call('queue:cow-work', array(
+            'connection' => 'disconnecting',
+            '--workers' => 1,
+            '--sleep' => 0,
+            '--max-time' => 2,
+            '--json' => true,
+            '--no-interaction' => true,
+        ));
+        $elapsed = microtime(true) - $startedAt;
+        $output = $kernel->output();
+        preg_match_all('/"type":"worker_spawned"/', $output, $matches);
+
+        $this->assertSame(0, $status, $output);
+        $this->assertGreaterThanOrEqual(2, $elapsed);
+        $this->assertNotFalse(strpos($output, '"state":"connection_lost"'));
+        $this->assertGreaterThanOrEqual(2, count($matches[0]));
+        $this->assertLessThanOrEqual(6, count($matches[0]), 'Connection loss caused an unbounded fork loop.');
+        $this->assertNotFalse(strpos($output, '"reason":"max_time"'));
     }
 }

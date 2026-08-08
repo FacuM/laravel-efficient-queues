@@ -35,6 +35,7 @@ Every job still gets process isolation. Each child begins as a copy-on-write vie
 - Keeps job reservation and all external connections out of the parent process.
 - Supports native `queue:work` options plus `--workers` and newline-delimited `--json` events.
 - Handles signals, `queue:restart`, max jobs, max time, and empty-queue shutdown.
+- Reaps and replaces crashed workers/observers and backs off boundedly on queue connection loss.
 - Classifies processed, released, failed, timed-out, crashed, and fatal attempts.
 - Records masters, slots, attempts, queue depth, and Linux PSS/USS memory samples.
 - Includes a dependency-free dashboard with configurable authorization.
@@ -243,6 +244,8 @@ stderr_logfile=/dev/stderr
 | `fork_safety.strict` | `true` | Reject unsafe inherited state. |
 | `fork_safety.maximum_parent_private_delta_mb` | `64` | Drain a parent that dirties too much memory. |
 | `process.shutdown_grace_seconds` | `90` | Delay before remaining children receive `SIGKILL`. |
+| `process.connection_failure_backoff_seconds` | `1` | First per-slot delay after queue connection loss. |
+| `process.connection_failure_backoff_max_seconds` | `30` | Maximum exponential reconnect delay. |
 | `telemetry.enabled` | `true` | Persist observer events. |
 | `telemetry.connection` | default DB | Observer/dashboard storage connection. |
 | `telemetry.retention_days` | `7` | History retention. |
@@ -268,6 +271,7 @@ This package optimizes memory and isolation. It does not turn at-least-once queu
 - [Operations](docs/OPERATIONS.md)
 - [Compatibility](docs/COMPATIBILITY.md)
 - [Testing](docs/TESTING.md)
+- [Fault-injection and process-consistency validation](docs/FAULT-INJECTION-VALIDATION.md)
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Prior art and GitHub survey](docs/RESEARCH.md)
 - [Security policy](SECURITY.md)

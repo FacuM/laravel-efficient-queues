@@ -3,6 +3,7 @@
 namespace FacuM\EfficientQueues\Tests\Integration;
 
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
+use FacuM\EfficientQueues\Tests\Fixtures\DisconnectingQueueConnector;
 use FacuM\EfficientQueues\Tests\Fixtures\RecordingJob;
 use FacuM\EfficientQueues\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
@@ -59,6 +60,8 @@ class ProcessLifecycleTest extends TestCase
         @unlink($this->databasePath);
         @unlink($this->telemetryPath);
         @unlink($this->outputPath);
+        @unlink($this->outputPath . '.sigkill.marker');
+        @unlink($this->outputPath . '.php-oom.marker');
     }
 
     public function testMaximumJobsIsGlobalAcrossConcurrentSlots()
@@ -113,6 +116,186 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame('timed_out', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
     }
 
+    public function testSigkillOfAWorkingChildIsReapedAndTheJobIsRetriedInANewProcess()
+    {
+        $this->app['config']->set('queue.connections.database.retry_after', 2);
+        Bus::dispatch(new LifecycleJob('sigkill-once', $this->outputPath));
+        Bus::dispatch(new LifecycleJob('success-after-sigkill', $this->outputPath));
+
+        $status = $this->runWorker(array(
+            '--workers' => 1,
+            '--max-jobs' => 3,
+            '--max-time' => 20,
+            '--tries' => 3,
+        ));
+        $lines = $this->parsedOutputLines();
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame(array('1', '2'), array_column($lines['sigkill-once'], 1));
+        $this->assertNotSame($lines['sigkill-once'][0][2], $lines['sigkill-once'][1][2]);
+        $this->assertCount(1, $lines['success-after-sigkill']);
+        $statuses = $this->telemetry()->table('efficient_queue_job_runs')->pluck('status')->all();
+        $this->assertContains('crashed', $statuses);
+        $this->assertGreaterThanOrEqual(2, count(array_filter($statuses, function ($value) {
+            return $value === 'processed';
+        })));
+    }
+
+    public function testPhpMemoryExhaustionOnlyDestroysItsChildAndThePoolContinues()
+    {
+        $this->app['config']->set('queue.connections.database.retry_after', 2);
+        Bus::dispatch(new LifecycleJob('php-oom-once', $this->outputPath));
+        Bus::dispatch(new LifecycleJob('success-after-php-oom', $this->outputPath));
+
+        $status = $this->runWorker(array(
+            '--workers' => 1,
+            '--max-jobs' => 3,
+            '--max-time' => 20,
+            '--tries' => 3,
+            '--memory' => 1024,
+        ));
+        $lines = $this->parsedOutputLines();
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame(array('1', '2'), array_column($lines['php-oom-once'], 1));
+        $this->assertNotSame($lines['php-oom-once'][0][2], $lines['php-oom-once'][1][2]);
+        $this->assertCount(1, $lines['success-after-php-oom']);
+        $this->assertContains(
+            'crashed',
+            $this->telemetry()->table('efficient_queue_job_runs')->pluck('status')->all()
+        );
+    }
+
+    public function testRepeatedWorkerAndObserverDeathsLeaveNoPersistentZombies()
+    {
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+
+        if ($masterPid === 0) {
+            $status = $this->runWorker(array('--workers' => 2, '--max-time' => 30));
+            exit($status);
+        }
+
+        $knownChildren = array();
+        $waitStatus = 0;
+        try {
+            $layout = $this->waitForProcessLayout($masterPid, 2, 8);
+            $this->assertCount(2, $layout['workers']);
+            $this->assertCount(1, $layout['observers']);
+
+            for ($iteration = 0; $iteration < 3; $iteration++) {
+                $victim = $layout['workers'][0];
+                $knownChildren[] = $victim;
+                posix_kill($victim, SIGKILL);
+                $layout = $this->waitForReplacement($masterPid, $victim, 2, 8);
+                $this->assertFileDoesNotExist('/proc/' . $victim);
+                $this->assertNoZombieChildren($masterPid);
+            }
+
+            $observer = $layout['observers'][0];
+            $knownChildren[] = $observer;
+            posix_kill($observer, SIGKILL);
+            $layout = $this->waitForObserverReplacement($masterPid, $observer, 2, 8);
+            $this->assertFileDoesNotExist('/proc/' . $observer);
+            $this->assertNoZombieChildren($masterPid);
+            $knownChildren = array_merge($knownChildren, $layout['workers'], $layout['observers']);
+
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $waitStatus, 8));
+            $this->assertTrue(pcntl_wifexited($waitStatus));
+            $this->assertSame(0, pcntl_wexitstatus($waitStatus));
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $waitStatus);
+            }
+        }
+
+        foreach (array_unique($knownChildren) as $childPid) {
+            $this->assertFileDoesNotExist('/proc/' . $childPid);
+        }
+    }
+
+    public function testSigkillOfTheMasterDoesNotLeaveOrphanedWorkersOrObserver()
+    {
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+
+        if ($masterPid === 0) {
+            $status = $this->runWorker(array('--workers' => 2, '--max-time' => 30));
+            exit($status);
+        }
+
+        $children = array();
+        $waitStatus = 0;
+        try {
+            $layout = $this->waitForProcessLayout($masterPid, 2, 8);
+            $children = array_merge($layout['workers'], $layout['observers']);
+            $this->assertCount(3, $children);
+
+            posix_kill($masterPid, SIGKILL);
+            $this->assertTrue($this->waitForExit($masterPid, $waitStatus, 8));
+            $this->assertTrue(pcntl_wifsignaled($waitStatus));
+            $this->assertSame(SIGKILL, pcntl_wtermsig($waitStatus));
+            $this->assertTrue(
+                $this->waitForProcessesToDisappear($children, 8),
+                'A worker or observer remained orphaned after the master was killed.'
+            );
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $waitStatus);
+            }
+            foreach ($children as $childPid) {
+                if ($this->processExists($childPid)) {
+                    posix_kill($childPid, SIGKILL);
+                }
+            }
+        }
+
+        foreach ($children as $childPid) {
+            $this->assertFileDoesNotExist('/proc/' . $childPid);
+        }
+    }
+
+    public function testLostQueueConnectionUsesBackoffAndKeepsTheMasterAlive()
+    {
+        $this->app['queue']->addConnector('disconnecting', function () {
+            return new DisconnectingQueueConnector();
+        });
+        $this->app['config']->set('queue.connections.disconnecting', array(
+            'driver' => 'disconnecting',
+            'queue' => 'default',
+        ));
+        $this->app['config']->set('efficient-queues.process.connection_failure_backoff_seconds', 0.25);
+        $this->app['config']->set('efficient-queues.process.connection_failure_backoff_max_seconds', 1);
+
+        $startedAt = microtime(true);
+        $status = $this->runWorker(array(
+            'connection' => 'disconnecting',
+            '--workers' => 1,
+            '--sleep' => 0,
+            '--max-time' => 3,
+        ));
+        $elapsed = microtime(true) - $startedAt;
+        $events = $this->jsonOutputEvents();
+        $spawned = array_values(array_filter($events, function ($event) {
+            return isset($event['type']) && $event['type'] === 'worker_spawned';
+        }));
+        $exited = array_values(array_filter($events, function ($event) {
+            return isset($event['type'], $event['payload']['state']) &&
+                $event['type'] === 'worker_exited' &&
+                $event['payload']['state'] === 'connection_lost';
+        }));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertGreaterThanOrEqual(3, $elapsed);
+        $this->assertGreaterThanOrEqual(2, count($spawned));
+        $this->assertLessThanOrEqual(5, count($spawned), 'Connection loss caused an unbounded fork loop.');
+        $this->assertNotEmpty($exited);
+        $this->assertSame('max_time', $this->lastEventPayload($events, 'master_stopped')['reason']);
+    }
+
     public function testSigtermStopsAnIdleMasterAndItsChildren()
     {
         $masterPid = pcntl_fork();
@@ -161,6 +344,156 @@ class ProcessLifecycleTest extends TestCase
     private function outputLines()
     {
         return array_values(array_filter(file($this->outputPath, FILE_IGNORE_NEW_LINES)));
+    }
+
+    private function parsedOutputLines()
+    {
+        $parsed = array();
+        foreach ($this->outputLines() as $line) {
+            $parts = explode('|', $line);
+            $parsed[$parts[0]][] = $parts;
+        }
+
+        return $parsed;
+    }
+
+    private function jsonOutputEvents()
+    {
+        $events = array();
+        foreach (preg_split('/\R/', trim(Artisan::output())) as $line) {
+            $event = json_decode($line, true);
+            if (is_array($event)) {
+                $events[] = $event;
+            }
+        }
+
+        return $events;
+    }
+
+    private function lastEventPayload(array $events, $type)
+    {
+        $payload = null;
+        foreach ($events as $event) {
+            if (isset($event['type']) && $event['type'] === $type) {
+                $payload = isset($event['payload']) ? $event['payload'] : array();
+            }
+        }
+
+        return $payload;
+    }
+
+    private function waitForProcessLayout($masterPid, $workerCount, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            $layout = $this->processLayout($masterPid);
+            if (count($layout['workers']) === $workerCount && count($layout['observers']) === 1) {
+                return $layout;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return $this->processLayout($masterPid);
+    }
+
+    private function waitForReplacement($masterPid, $oldPid, $workerCount, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            $layout = $this->processLayout($masterPid);
+            if (count($layout['workers']) === $workerCount &&
+                count($layout['observers']) === 1 &&
+                !in_array($oldPid, $layout['workers'], true)) {
+                return $layout;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return $this->processLayout($masterPid);
+    }
+
+    private function waitForObserverReplacement($masterPid, $oldPid, $workerCount, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            $layout = $this->processLayout($masterPid);
+            if (count($layout['workers']) === $workerCount &&
+                count($layout['observers']) === 1 &&
+                !in_array($oldPid, $layout['observers'], true)) {
+                return $layout;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return $this->processLayout($masterPid);
+    }
+
+    private function processLayout($masterPid)
+    {
+        $layout = array('workers' => array(), 'observers' => array(), 'other' => array());
+        $childrenPath = '/proc/' . $masterPid . '/task/' . $masterPid . '/children';
+        $contents = @file_get_contents($childrenPath);
+        $children = $contents === false ? array() : preg_split('/\s+/', trim($contents), -1, PREG_SPLIT_NO_EMPTY);
+
+        foreach ($children as $childPid) {
+            $childPid = (int) $childPid;
+            $command = str_replace("\0", ' ', (string) @file_get_contents('/proc/' . $childPid . '/cmdline'));
+            if (strpos($command, 'efficient-queue: slot ') !== false) {
+                $layout['workers'][] = $childPid;
+            } elseif (strpos($command, 'efficient-queue: observer') !== false) {
+                $layout['observers'][] = $childPid;
+            } else {
+                $layout['other'][] = $childPid;
+            }
+        }
+
+        sort($layout['workers']);
+        sort($layout['observers']);
+
+        return $layout;
+    }
+
+    private function assertNoZombieChildren($masterPid)
+    {
+        $layout = $this->processLayout($masterPid);
+        foreach (array_merge($layout['workers'], $layout['observers'], $layout['other']) as $childPid) {
+            $status = (string) @file_get_contents('/proc/' . $childPid . '/status');
+            $this->assertSame(0, preg_match('/^State:\s+Z/m', $status), 'A persistent zombie child was found: ' . $childPid);
+        }
+    }
+
+    private function waitForExit($pid, &$status, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            if (pcntl_waitpid($pid, $status, WNOHANG) === $pid) {
+                return true;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
+    private function waitForProcessesToDisappear(array $pids, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            $remaining = array_filter($pids, function ($pid) {
+                return $this->processExists($pid);
+            });
+            if (!$remaining) {
+                return true;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
+    private function processExists($pid)
+    {
+        return $pid > 1 && posix_kill($pid, 0);
     }
 
     private function telemetry()

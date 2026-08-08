@@ -104,6 +104,7 @@ Oversized events become a small `event_truncated` event. Payloads and traces are
 | `timed_out` | Laravel emitted a timeout or the child died from its alarm. |
 | `exception` | An exception escaped without a detectable release/failure state. |
 | `crashed` | A started child exited without a terminal Laravel event. |
+| `connection_lost` | Laravel detected a lost queue connection and the slot exited for a backed-off replacement. |
 
 `JobExceptionOccurred` is not immediately final because Laravel can release afterward. The child waits until native exception handling completes, then inspects released/failed state.
 
@@ -122,6 +123,8 @@ Oversized events become a small `event_truncated` event. Payloads and traces are
 
 Native daemon children install Laravel's signal handlers and can finish the current attempt. Remaining children receive `SIGKILL` only after `shutdown_grace_seconds`. The observer watches the shared `illuminate:queue:restart` cache value and requests a drain when it changes.
 
+Before every native queue loop, a worker also checks that its parent PID is still the original master. If an uncatchable master failure changed the PPID, the worker exits before another reservation. The observer exits when its IPC channel reaches EOF. A host init or process manager must reap those adopted descendants; no orphan can call `waitpid()` for itself.
+
 ## Memory accounting
 
 On Linux, `/proc/<pid>/smaps_rollup` provides:
@@ -137,10 +140,14 @@ Samples include parent, observer, and children. Aggregate PSS is the group cost.
 
 - A fatal job destroys only its disposable child.
 - The master synthesizes crashed/timed-out completion when required.
+- A lost queue connection is classified separately and uses bounded per-slot exponential restart backoff.
+- Laravel 5.x workers that self-terminate on connection loss are classified from `WorkerStopping` before their native `SIGKILL`.
 - Observer failure does not stop queue execution.
 - A failed `pcntl_fork()` triggers a fatal drain.
 - Telemetry failures drop a batch but never acknowledge/release a job.
 - Delivery remains at least once; application idempotency and backend visibility still apply.
+
+Real worker, observer, master, network, broker, PHP OOM, and kernel OOM behavior is recorded in [Fault-Injection and Process-Consistency Validation](FAULT-INJECTION-VALIDATION.md).
 
 ## Extension events
 

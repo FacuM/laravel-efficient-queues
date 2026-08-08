@@ -1,0 +1,60 @@
+x-runtime: &runtime
+  image: efficient-queues-fault-runtime:local
+  depends_on:
+    redis:
+      condition: service_healthy
+  environment:
+    APP_ENV: testing
+    BENCHMARK_FIXTURE_MB: ${FAULT_FIXTURE_MB:-64}
+    EFFICIENT_QUEUES_DASHBOARD: "false"
+    EFFICIENT_QUEUES_TELEMETRY: "false"
+    REDIS_QUEUE_RETRY_AFTER: ${FAULT_RETRY_AFTER:-10}
+  init: true
+  volumes:
+    - ../..:/package:ro
+    - ./results:/fault-results
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - always
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes:
+      - redis-data:/data
+
+  runtime:
+    <<: *runtime
+    build:
+      context: ../..
+      dockerfile: benchmarks/Dockerfile
+    command: ["sleep", "infinity"]
+
+  cow-oom:
+    <<: *runtime
+    command: ["sleep", "infinity"]
+    mem_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    memswap_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    pids_limit: 128
+    profiles: ["oom"]
+
+  native-oom:
+    <<: *runtime
+    command: ["sleep", "infinity"]
+    mem_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    memswap_limit: ${FAULT_MEMORY_LIMIT:-512m}
+    pids_limit: 128
+    profiles: ["oom"]
+
+volumes:
+  redis-data:
