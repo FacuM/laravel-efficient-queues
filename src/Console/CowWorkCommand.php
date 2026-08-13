@@ -49,6 +49,15 @@ class CowWorkCommand extends Command
         $defaultConnection = $config->get('queue.default');
         $defaultWorkers = (int) $config->get('efficient-queues.workers', 1);
         $options = CommandOptions::fromCommand($this, $defaultConnection, $defaultWorkers);
+        $stopWhenEmptyForWasProvided = method_exists($this->input, 'hasParameterOption') &&
+            $this->input->hasParameterOption('--stop-when-empty-for');
+        if ($config->get('efficient-queues.pools.resolver') &&
+            ($options->bool('once') || $options->bool('stop_when_empty') ||
+                $options->integer('stop_when_empty_for') > 0 || $stopWhenEmptyForWasProvided)) {
+            $this->error('Dynamic queue pools do not support --once or --stop-when-empty options.');
+
+            return 1;
+        }
         if (!$options->get('queue')) {
             $options = $options->with(
                 'queue',
@@ -79,11 +88,18 @@ class CowWorkCommand extends Command
                 substr($payload['master_id'], 0, 8),
                 $payload['workers']
             ));
+        } elseif ($type === 'pool_topology_updated') {
+            $this->info(sprintf(
+                'Queue pool topology updated: %d pools, %d desired slots.',
+                isset($payload['pools']) ? count($payload['pools']) : 0,
+                isset($payload['workers']) ? $payload['workers'] : 0
+            ));
         } elseif ($type === 'job_started') {
             $this->line(sprintf(
-                '<fg=yellow>RUNNING</> [%s] %s (slot %d, PID %d)',
+                '<fg=yellow>RUNNING</> [%s] %s (pool %s, slot %d, PID %d)',
                 isset($payload['queue']) ? $payload['queue'] : 'default',
                 isset($payload['job_name']) ? $payload['job_name'] : 'Unknown job',
+                isset($payload['pool']) ? $payload['pool'] : 'default',
                 isset($payload['slot']) ? $payload['slot'] : 0,
                 isset($payload['pid']) ? $payload['pid'] : 0
             ));

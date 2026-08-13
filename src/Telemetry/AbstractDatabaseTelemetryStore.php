@@ -46,6 +46,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
                 'pid' => $this->value($payload, 'pid'),
                 'connection_name' => $this->value($payload, 'connection'),
                 'queues' => $this->encode($this->value($payload, 'queues')),
+                'pools' => $this->encode($this->value($payload, 'pools', array())),
                 'worker_count' => $this->value($payload, 'workers', 1),
                 'status' => 'running',
                 'package_version' => $this->value($payload, 'package_version'),
@@ -76,6 +77,9 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
             $this->upsert($this->table('workers'), array('id' => $payload['worker_id']), array(
                 'master_id' => $this->value($payload, 'master_id'),
                 'slot' => $this->value($payload, 'slot'),
+                'pool_name' => $this->value($payload, 'pool'),
+                'connection_name' => $this->value($payload, 'connection'),
+                'queues' => $this->value($payload, 'queues'),
                 'generation' => $this->value($payload, 'generation', 1),
                 'pid' => $this->value($payload, 'pid'),
                 'state' => 'booting',
@@ -83,6 +87,16 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
                 'heartbeat_at' => $timestamp,
                 'updated_at' => $timestamp,
                 'created_at' => $timestamp,
+            ));
+            return;
+        }
+
+        if ($type === 'pool_topology_updated') {
+            $this->table('masters')->where('id', $this->value($payload, 'master_id'))->update(array(
+                'pools' => $this->encode($this->value($payload, 'pools', array())),
+                'worker_count' => $this->value($payload, 'workers', 0),
+                'heartbeat_at' => $timestamp,
+                'updated_at' => $timestamp,
             ));
             return;
         }
@@ -111,6 +125,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
                 'job_id' => $this->stringValue($payload, 'job_id'),
                 'job_name' => $this->value($payload, 'job_name', 'Unknown job'),
                 'connection_name' => $this->value($payload, 'connection'),
+                'pool_name' => $this->value($payload, 'pool'),
                 'queue' => $this->value($payload, 'queue'),
                 'attempt' => $this->value($payload, 'attempt', 0),
                 'status' => 'running',
@@ -172,6 +187,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
             $this->table('queue_depths')->insert(array(
                 'master_id' => $this->value($payload, 'master_id'),
                 'connection_name' => $this->value($payload, 'connection'),
+                'pool_name' => $this->value($payload, 'pool'),
                 'queue' => $this->value($payload, 'queue'),
                 'depth' => $this->value($payload, 'depth'),
                 'approximate' => $this->value($payload, 'approximate', true) ? 1 : 0,

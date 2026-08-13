@@ -49,6 +49,8 @@ class CowMaster
     private $reporter;
     private $options;
     private $startedAt;
+    private $dynamicPools = false;
+    private $desiredPools = array();
 
     public function __construct(
         $application,
@@ -71,6 +73,7 @@ class CowMaster
     {
         $this->requirements->assertSupported();
         $this->options = $options;
+        $this->dynamicPools = (bool) $this->application['config']->get('efficient-queues.pools.resolver');
         $this->reporter = $reporter;
         $this->startedAt = microtime(true);
         $this->masterId = Identifiers::random();
@@ -110,18 +113,47 @@ class CowMaster
             return;
         }
 
+        if ($this->dynamicPools) {
+            $this->ensureDynamicSlots();
+            return;
+        }
+
         $workerCount = $this->options->bool('once') ? 1 : $this->options->integer('workers', 1);
+        $poolName = $this->options->get('name', 'default');
         for ($slot = 1; $slot <= $workerCount; $slot++) {
-            if ($this->slotExists($slot) || microtime(true) < $this->spawnTime($slot)) {
+            $slotKey = $this->slotKey($poolName, $slot);
+            if ($this->slotExists($slotKey) || microtime(true) < $this->spawnTime($slotKey)) {
                 continue;
             }
-            if ($this->options->bool('stop_when_empty') && isset($this->emptySlots[$slot])) {
+            if ($this->options->bool('stop_when_empty') && isset($this->emptySlots[$slotKey])) {
                 continue;
             }
             if (!$this->hasReservationCapacity()) {
                 continue;
             }
-            $this->spawnWorker($slot);
+            $this->spawnWorker($poolName, $slot, $this->options);
+        }
+    }
+
+    private function ensureDynamicSlots()
+    {
+        foreach ($this->desiredPools as $pool) {
+            $poolOptions = $this->options
+                ->with('name', $pool['name'])
+                ->with('connection', $pool['connection'])
+                ->with('queue', $pool['queue'])
+                ->with('workers', $pool['workers']);
+
+            for ($slot = 1; $slot <= $pool['workers']; $slot++) {
+                $slotKey = $this->slotKey($pool['name'], $slot);
+                if ($this->slotExists($slotKey) || microtime(true) < $this->spawnTime($slotKey)) {
+                    continue;
+                }
+                if (!$this->hasReservationCapacity()) {
+                    continue;
+                }
+                $this->spawnWorker($pool['name'], $slot, $poolOptions);
+            }
         }
     }
 
@@ -142,11 +174,12 @@ class CowMaster
         return ($this->jobsStarted + $unstarted) < $maximumJobs;
     }
 
-    private function spawnWorker($slotNumber)
+    private function spawnWorker($poolName, $slotNumber, CommandOptions $workerOptions)
     {
         $pair = IpcChannel::pair();
-        $generation = isset($this->generations[$slotNumber]) ? $this->generations[$slotNumber] + 1 : 1;
-        $workerId = $this->masterId . ':' . $slotNumber . ':' . $generation;
+        $slotKey = $this->slotKey($poolName, $slotNumber);
+        $generation = isset($this->generations[$slotKey]) ? $this->generations[$slotKey] + 1 : 1;
+        $workerId = $this->masterId . ':' . $poolName . ':' . $slotNumber . ':' . $generation;
         $pid = pcntl_fork();
 
         if ($pid === -1) {
@@ -164,15 +197,23 @@ class CowMaster
             $this->forkSafety->afterFork('worker');
             $channel = new IpcChannel($pair[1], $this->maximumEventBytes(), true);
             $runner = $this->application->make(WorkerChildRunner::class);
-            $status = $runner->run($this->masterId, $slotNumber, $this->options, $channel);
+            $status = $runner->run(
+                $this->masterId,
+                $slotNumber,
+                $workerOptions,
+                $channel,
+                $this->dynamicPools ? $poolName : null
+            );
             $channel->close();
             exit($status);
         }
 
         fclose($pair[1]);
-        $this->generations[$slotNumber] = $generation;
+        $this->generations[$slotKey] = $generation;
         $this->slots[$pid] = array(
             'pid' => $pid,
+            'key' => $slotKey,
+            'pool' => $poolName,
             'slot' => $slotNumber,
             'generation' => $generation,
             'worker_id' => $workerId,
@@ -183,16 +224,21 @@ class CowMaster
             'connection_lost' => false,
             'spawned_at' => microtime(true),
             'run_id' => null,
+            'retiring' => false,
+            'options' => $workerOptions,
         );
 
         $this->forward($this->event('worker_spawned', array(
             'master_id' => $this->masterId,
             'worker_id' => $workerId,
+            'pool' => $poolName,
             'slot' => $slotNumber,
             'generation' => $generation,
             'pid' => $pid,
+            'connection' => $workerOptions->get('connection'),
+            'queues' => $workerOptions->get('queue'),
         )));
-        $this->report('worker_spawned', array('slot' => $slotNumber, 'pid' => $pid));
+        $this->report('worker_spawned', array('pool' => $poolName, 'slot' => $slotNumber, 'pid' => $pid));
     }
 
     private function spawnObserver()
@@ -281,6 +327,7 @@ class CowMaster
             }
             $event['payload']['master_id'] = $this->masterId;
             $event['payload']['worker_id'] = $slot['worker_id'];
+            $event['payload']['pool'] = $slot['pool'];
             $event['payload']['slot'] = $slot['slot'];
             $event['payload']['pid'] = isset($event['pid']) ? (int) $event['pid'] : (int) $pid;
 
@@ -289,7 +336,7 @@ class CowMaster
                     $slot['started'] = true;
                     $slot['run_id'] = isset($event['payload']['run_id']) ? $event['payload']['run_id'] : null;
                     $this->jobsStarted++;
-                    $this->connectionFailures[$slot['slot']] = 0;
+                    $this->connectionFailures[$slot['key']] = 0;
                     $this->emptySlots = array();
                     $this->emptySince = null;
                 }
@@ -306,7 +353,7 @@ class CowMaster
                 if (!$this->shutdownRequested) {
                     $slot['connection_lost'] = true;
                     $this->report('warning', array(
-                        'message' => 'Worker slot ' . $slot['slot'] . ' lost its queue connection and will be replaced with backoff.',
+                        'message' => 'Worker slot ' . $slot['pool'] . ':' . $slot['slot'] . ' lost its queue connection and will be replaced with backoff.',
                     ));
                 }
             } elseif ($event['type'] === 'worker_exception' || $event['type'] === 'worker_fatal') {
@@ -332,8 +379,49 @@ class CowMaster
                 $this->requestShutdown('queue_restart');
             } elseif ($event['type'] === 'observer_error') {
                 $this->report('warning', $payload);
+            } elseif ($event['type'] === 'pool_topology' && $this->dynamicPools) {
+                $this->applyPoolTopology(isset($payload['pools']) ? $payload['pools'] : array());
             }
         }
+    }
+
+    private function applyPoolTopology(array $pools)
+    {
+        $next = array();
+        foreach ($pools as $pool) {
+            if (!is_array($pool) || !isset($pool['name'])) {
+                return;
+            }
+            $next[$pool['name']] = $pool;
+        }
+
+        $this->desiredPools = $next;
+
+        foreach ($this->slots as $pid => &$slot) {
+            $desired = isset($next[$slot['pool']]) ? $next[$slot['pool']] : null;
+            $definitionChanged = $desired && (
+                $slot['options']->get('connection') !== $desired['connection'] ||
+                $slot['options']->get('queue') !== $desired['queue']
+            );
+            $surplus = !$desired || $slot['slot'] > (int) $desired['workers'] || $definitionChanged;
+            if (!$surplus || $slot['retiring']) {
+                continue;
+            }
+
+            $slot['retiring'] = true;
+            if (!$slot['started']) {
+                @posix_kill($pid, SIGTERM);
+            }
+        }
+        unset($slot);
+
+        $payload = array(
+            'master_id' => $this->masterId,
+            'pools' => array_values($next),
+            'workers' => $this->desiredWorkerCount(),
+        );
+        $this->forward($this->event('pool_topology_updated', $payload));
+        $this->report('pool_topology_updated', $payload);
     }
 
     private function reapChildren()
@@ -377,14 +465,14 @@ class CowMaster
         $connectionLost = !$this->shutdownRequested &&
             ($slot['connection_lost'] || $exitCode === WorkerChildRunner::EXIT_CONNECTION_LOST);
         if ($connectionLost && (microtime(true) - $slot['spawned_at']) >= $this->connectionFailureResetSeconds()) {
-            $this->connectionFailures[$slot['slot']] = 0;
+            $this->connectionFailures[$slot['key']] = 0;
         }
         $state = $connectionLost
             ? 'connection_lost'
             : ($slot['finished'] ? 'completed' : ($slot['started'] ? 'crashed' : 'exited'));
 
         if ($this->options->bool('stop_when_empty') && !$slot['started'] && $exitCode === 0) {
-            $this->emptySlots[$slot['slot']] = $slot['generation'];
+            $this->emptySlots[$slot['key']] = $slot['generation'];
         }
 
         if ($slot['started'] && !$slot['finished'] && $slot['run_id']) {
@@ -392,6 +480,7 @@ class CowMaster
             $this->forward($this->event('job_finished', array(
                 'master_id' => $this->masterId,
                 'worker_id' => $slot['worker_id'],
+                'pool' => $slot['pool'],
                 'slot' => $slot['slot'],
                 'run_id' => $slot['run_id'],
                 'status' => $connectionLost ? 'connection_lost' : ($exitSignal === SIGALRM ? 'timed_out' : 'crashed'),
@@ -404,18 +493,20 @@ class CowMaster
         unset($this->slots[$pid]);
         $restartDelay = max(0, $this->options->integer('rest'));
         if ($connectionLost) {
-            $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['slot']));
+            $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['key']));
         }
-        $this->nextSpawnAt[$slot['slot']] = microtime(true) + $restartDelay;
+        $this->nextSpawnAt[$slot['key']] = microtime(true) + $restartDelay;
         $this->forward($this->event('worker_exited', array(
             'master_id' => $this->masterId,
             'worker_id' => $slot['worker_id'],
+            'pool' => $slot['pool'],
             'slot' => $slot['slot'],
             'state' => $state,
             'exit_code' => $exitCode,
             'exit_signal' => $exitSignal,
         )));
         $this->report('worker_exited', array(
+            'pool' => $slot['pool'],
             'slot' => $slot['slot'],
             'pid' => $pid,
             'state' => $state,
@@ -438,8 +529,9 @@ class CowMaster
             } else {
                 $this->emptySlots = array();
                 $nextProbe = microtime(true) + max(0.1, $this->options->integer('sleep', 1));
+                $poolName = $this->options->get('name', 'default');
                 for ($number = 1; $number <= $workerCount; $number++) {
-                    $this->nextSpawnAt[$number] = $nextProbe;
+                    $this->nextSpawnAt[$this->slotKey($poolName, $number)] = $nextProbe;
                 }
             }
         }
@@ -522,7 +614,10 @@ class CowMaster
             return;
         }
 
-        $grace = max(1, (int) $this->application['config']->get('efficient-queues.process.shutdown_grace_seconds', 90));
+        $grace = (int) $this->application['config']->get('efficient-queues.process.shutdown_grace_seconds', 90);
+        if ($grace <= 0) {
+            return;
+        }
         if ((microtime(true) - $this->shutdownStartedAt) < $grace) {
             return;
         }
@@ -583,13 +678,20 @@ class CowMaster
 
     private function emitMasterStarted()
     {
+        $pools = $this->dynamicPools ? array_values($this->desiredPools) : array(array(
+            'name' => $this->options->get('name', 'default'),
+            'connection' => $this->options->get('connection'),
+            'queue' => $this->options->get('queue'),
+            'workers' => $this->options->integer('workers', 1),
+        ));
         $payload = array(
             'master_id' => $this->masterId,
             'host' => gethostname() ?: php_uname('n'),
             'pid' => getmypid(),
             'connection' => $this->options->get('connection'),
             'queues' => $this->options->get('queue'),
-            'workers' => $this->options->integer('workers', 1),
+            'workers' => $this->dynamicPools ? $this->desiredWorkerCount() : $this->options->integer('workers', 1),
+            'pools' => $pools,
             'package_version' => EfficientQueues::VERSION,
             'php_version' => PHP_VERSION,
             'laravel_version' => method_exists($this->application, 'version') ? $this->application->version() : null,
@@ -682,10 +784,10 @@ class CowMaster
         }
     }
 
-    private function slotExists($number)
+    private function slotExists($slotKey)
     {
         foreach ($this->slots as $slot) {
-            if ($slot['slot'] === $number) {
+            if ($slot['key'] === $slotKey) {
                 return true;
             }
         }
@@ -705,6 +807,21 @@ class CowMaster
     private function spawnTime($slot)
     {
         return isset($this->nextSpawnAt[$slot]) ? $this->nextSpawnAt[$slot] : 0;
+    }
+
+    private function slotKey($pool, $slot)
+    {
+        return (string) $pool . ':' . (int) $slot;
+    }
+
+    private function desiredWorkerCount()
+    {
+        $count = 0;
+        foreach ($this->desiredPools as $pool) {
+            $count += (int) $pool['workers'];
+        }
+
+        return $count;
     }
 
     private function maximumEventBytes()

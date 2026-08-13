@@ -123,6 +123,8 @@ Oversized events become a small `event_truncated` event. Payloads and traces are
 
 Native daemon children install Laravel's signal handlers and can finish the current attempt. Remaining children receive `SIGKILL` only after `shutdown_grace_seconds`. The observer watches the shared `illuminate:queue:restart` cache value and requests a drain when it changes.
 
+When a dynamic pool resolver is configured, the observer resolves and validates the complete topology after fork and sends it to the master over existing IPC. The master never constructs the resolver. Scale-down marks surplus slots as retiring: idle children receive `SIGTERM`, while active children finish and are not replaced. A zero shutdown grace disables forced termination.
+
 Before every native queue loop, a worker also checks that its parent PID is still the original master. If an uncatchable master failure changed the PPID, the worker exits before another reservation. The observer exits when its IPC channel reaches EOF. A host init or process manager must reap those adopted descendants; no orphan can call `waitpid()` for itself.
 
 ## Memory accounting

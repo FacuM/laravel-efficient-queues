@@ -5,6 +5,11 @@ return array(
 
     'workers' => (int) env('EFFICIENT_QUEUES_WORKERS', 1),
 
+    'pools' => array(
+        'resolver' => null,
+        'refresh_seconds' => 5,
+    ),
+
     'fork_safety' => array(
         'strict' => (bool) env('EFFICIENT_QUEUES_STRICT_FORK_SAFETY', true),
         'allowed_socket_targets' => array(),
@@ -30,6 +35,7 @@ return array(
 
     'telemetry' => array(
         'enabled' => (bool) env('EFFICIENT_QUEUES_TELEMETRY', true),
+        'load_migrations' => true,
         'driver' => env('EFFICIENT_QUEUES_TELEMETRY_DRIVER', 'auto'),
         'connection' => env('EFFICIENT_QUEUES_TELEMETRY_CONNECTION'),
         'retention_days' => 7,

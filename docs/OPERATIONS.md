@@ -101,6 +101,11 @@ Loaded PHP classes cannot hot-reload. A deploy should atomically place code, run
 | `SIGCONT` | Resume slots and workers. |
 
 The master escalates after `shutdown_grace_seconds`.
+Set `shutdown_grace_seconds` to `0` when jobs must drain indefinitely. The external process manager and container runtime must then permit the same unbounded drain.
+
+## Dynamic pools
+
+Configure `pools.resolver` with a `PoolTopologyResolver` implementation to manage multiple isolated queue pools under one master. The observer resolves topology immediately and then every `pools.refresh_seconds`. Invalid updates are reported and ignored; the last valid topology remains active. Do not configure `--once` or `--stop-when-empty` in this mode.
 
 ## Health and capacity
 

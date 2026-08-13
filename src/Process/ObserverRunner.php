@@ -3,6 +3,8 @@
 namespace FacuM\EfficientQueues\Process;
 
 use DateTimeImmutable;
+use FacuM\EfficientQueues\Contracts\PoolTopologyResolver;
+use FacuM\EfficientQueues\Events\ObserverBooting;
 use FacuM\EfficientQueues\Ipc\IpcChannel;
 use FacuM\EfficientQueues\Telemetry\NullTelemetryStore;
 use FacuM\EfficientQueues\Telemetry\TelemetryStoreFactory;
@@ -11,16 +13,27 @@ class ObserverRunner
 {
     private $application;
     private $factory;
+    private $poolResolver;
+    private $poolTopology;
+    private $lastPoolTopologyHash;
 
-    public function __construct($application, TelemetryStoreFactory $factory)
+    public function __construct(
+        $application,
+        TelemetryStoreFactory $factory,
+        PoolTopologyResolver $poolResolver = null,
+        PoolTopology $poolTopology = null
+    )
     {
         $this->application = $application;
         $this->factory = $factory;
+        $this->poolResolver = $poolResolver;
+        $this->poolTopology = $poolTopology ?: new PoolTopology();
     }
 
     public function run($masterId, IpcChannel $channel)
     {
         $this->setProcessTitle('efficient-queue: observer');
+        $this->dispatch(new ObserverBooting($masterId, getmypid()));
         $store = $this->resolveStore($channel);
         $batch = array();
         $running = true;
@@ -28,6 +41,7 @@ class ObserverRunner
         $lastRestartCheck = 0;
         $lastDepthCheck = 0;
         $lastPrune = 0;
+        $lastPoolRefresh = 0;
         $restartBaseline = null;
         $queueContext = array();
         $flushInterval = max(0.01, ((int) $this->config('telemetry.flush_interval_milliseconds', 250)) / 1000);
@@ -49,10 +63,20 @@ class ObserverRunner
                 if ($event['type'] === 'master_started') {
                     $queueContext = isset($event['payload']) ? $event['payload'] : array();
                 }
+                if ($event['type'] === 'pool_topology_updated') {
+                    $queueContext['pools'] = isset($event['payload']['pools'])
+                        ? $event['payload']['pools']
+                        : array();
+                }
                 $batch[] = $event;
             }
 
             $now = microtime(true);
+            if ($this->poolResolver && ($lastPoolRefresh === 0 ||
+                ($now - $lastPoolRefresh) >= $this->poolRefreshSeconds())) {
+                $this->refreshPools($channel);
+                $lastPoolRefresh = $now;
+            }
             if ($batch && (count($batch) >= $batchSize || ($now - $lastFlush) >= $flushInterval)) {
                 $this->flush($store, $batch, $channel);
                 $batch = array();
@@ -110,6 +134,44 @@ class ObserverRunner
         }
     }
 
+    private function refreshPools(IpcChannel $channel)
+    {
+        try {
+            $pools = array_values($this->poolTopology->normalize(
+                $this->poolResolver->resolve(),
+                $this->application['config']->get('queue.default')
+            ));
+            $hash = sha1(json_encode($pools));
+            if ($hash === $this->lastPoolTopologyHash) {
+                return;
+            }
+
+            $this->lastPoolTopologyHash = $hash;
+            $channel->send('pool_topology', array('pools' => $pools));
+        } catch (\Throwable $exception) {
+            $channel->send('observer_error', array(
+                'operation' => 'resolve_pool_topology',
+                'exception_class' => get_class($exception),
+                'exception_message' => $this->truncate($exception->getMessage()),
+            ));
+        }
+    }
+
+    private function poolRefreshSeconds()
+    {
+        return max(0.1, (float) $this->application['config']->get(
+            'efficient-queues.pools.refresh_seconds',
+            5
+        ));
+    }
+
+    private function dispatch($event)
+    {
+        if ($this->application->bound('events')) {
+            $this->application->make('events')->dispatch($event);
+        }
+    }
+
     private function flush($store, array $events, IpcChannel $channel)
     {
         try {
@@ -151,6 +213,17 @@ class ObserverRunner
     private function queueDepthEvents($masterId, array $context)
     {
         $events = array();
+        if (isset($context['pools']) && is_array($context['pools']) && $context['pools']) {
+            foreach ($context['pools'] as $pool) {
+                if (!is_array($pool)) {
+                    continue;
+                }
+                $events = array_merge($events, $this->poolDepthEvents($masterId, $pool));
+            }
+
+            return $events;
+        }
+
         $connectionName = isset($context['connection']) ? $context['connection'] : null;
         $queueList = isset($context['queues']) ? $context['queues'] : null;
         $queues = $queueList ? explode(',', $queueList) : array(null);
@@ -165,6 +238,40 @@ class ObserverRunner
                     'pid' => getmypid(),
                     'payload' => array(
                         'master_id' => $masterId,
+                        'connection' => $connectionName,
+                        'queue' => $queue,
+                        'depth' => $connection->size($queue),
+                        'approximate' => in_array($this->queueDriver($connectionName), array('sqs'), true),
+                    ),
+                );
+            }
+        } catch (\Throwable $exception) {
+            return array();
+        }
+
+        return $events;
+    }
+
+    private function poolDepthEvents($masterId, array $pool)
+    {
+        $events = array();
+        $connectionName = isset($pool['connection']) ? $pool['connection'] : null;
+        $queueList = isset($pool['queue']) ? $pool['queue'] : null;
+
+        try {
+            $connection = $this->application->make('queue')->connection($connectionName);
+            foreach (explode(',', (string) $queueList) as $queue) {
+                $queue = trim($queue);
+                if ($queue === '') {
+                    continue;
+                }
+                $events[] = array(
+                    'type' => 'queue_depth',
+                    'timestamp' => gmdate('Y-m-d\TH:i:s\Z'),
+                    'pid' => getmypid(),
+                    'payload' => array(
+                        'master_id' => $masterId,
+                        'pool' => isset($pool['name']) ? $pool['name'] : null,
                         'connection' => $connectionName,
                         'queue' => $queue,
                         'depth' => $connection->size($queue),

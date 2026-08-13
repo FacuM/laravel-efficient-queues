@@ -12,6 +12,7 @@ use FacuM\EfficientQueues\Memory\ProcessGroupMemorySampler;
 use FacuM\EfficientQueues\Memory\ProcessMemoryReader;
 use FacuM\EfficientQueues\Process\CowMaster;
 use FacuM\EfficientQueues\Process\ObserverRunner;
+use FacuM\EfficientQueues\Process\PoolTopology;
 use FacuM\EfficientQueues\Process\WorkerChildRunner;
 use FacuM\EfficientQueues\Telemetry\TelemetryStoreFactory;
 use Illuminate\Support\ServiceProvider;
@@ -37,11 +38,22 @@ class EfficientQueuesServiceProvider extends ServiceProvider
         $this->app->singleton(TelemetryStoreFactory::class, function ($app) {
             return new TelemetryStoreFactory($app);
         });
+        $this->app->singleton(PoolTopology::class, function () {
+            return new PoolTopology();
+        });
         $this->app->bind(WorkerChildRunner::class, function ($app) {
             return new WorkerChildRunner($app, $app->make(WorkerOptionsFactory::class));
         });
         $this->app->bind(ObserverRunner::class, function ($app) {
-            return new ObserverRunner($app, $app->make(TelemetryStoreFactory::class));
+            $resolverClass = $app['config']->get('efficient-queues.pools.resolver');
+            $resolver = $resolverClass ? $app->make($resolverClass) : null;
+
+            return new ObserverRunner(
+                $app,
+                $app->make(TelemetryStoreFactory::class),
+                $resolver,
+                $app->make(PoolTopology::class)
+            );
         });
         $this->app->bind(CowMaster::class, function ($app) {
             return new CowMaster(
@@ -67,7 +79,8 @@ class EfficientQueuesServiceProvider extends ServiceProvider
             ), 'efficient-queues-migrations');
         }
 
-        if (method_exists($this, 'loadMigrationsFrom')) {
+        if (method_exists($this, 'loadMigrationsFrom') &&
+            $this->app['config']->get('efficient-queues.telemetry.load_migrations', true)) {
             $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
         }
         $this->loadViewsFrom(__DIR__ . '/../resources/views', 'efficient-queues');

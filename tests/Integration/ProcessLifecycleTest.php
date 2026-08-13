@@ -3,7 +3,9 @@
 namespace FacuM\EfficientQueues\Tests\Integration;
 
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
+use FacuM\EfficientQueues\Tests\Fixtures\BlockingJob;
 use FacuM\EfficientQueues\Tests\Fixtures\DisconnectingQueueConnector;
+use FacuM\EfficientQueues\Tests\Fixtures\FilePoolTopologyResolver;
 use FacuM\EfficientQueues\Tests\Fixtures\RecordingJob;
 use FacuM\EfficientQueues\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
@@ -16,12 +18,16 @@ class ProcessLifecycleTest extends TestCase
     private $databasePath;
     private $telemetryPath;
     private $outputPath;
+    private $poolTopologyPath;
+    private $releasePath;
 
     protected function setUp(): void
     {
         $this->databasePath = tempnam(sys_get_temp_dir(), 'efficient-queues-lifecycle-db-');
         $this->telemetryPath = tempnam(sys_get_temp_dir(), 'efficient-queues-lifecycle-telemetry-');
         $this->outputPath = tempnam(sys_get_temp_dir(), 'efficient-queues-lifecycle-output-');
+        $this->poolTopologyPath = tempnam(sys_get_temp_dir(), 'efficient-queues-pools-');
+        $this->releasePath = $this->outputPath . '.release';
         parent::setUp();
 
         $this->app['config']->set('database.default', 'sqlite');
@@ -62,6 +68,8 @@ class ProcessLifecycleTest extends TestCase
         @unlink($this->outputPath);
         @unlink($this->outputPath . '.sigkill.marker');
         @unlink($this->outputPath . '.php-oom.marker');
+        @unlink($this->poolTopologyPath);
+        @unlink($this->releasePath);
     }
 
     public function testMaximumJobsIsGlobalAcrossConcurrentSlots()
@@ -329,6 +337,220 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame(0, pcntl_wexitstatus($waitStatus));
     }
 
+    public function testDynamicPoolsProcessIsolatedQueuesUnderOneMaster()
+    {
+        $this->app['config']->set('efficient-queues.pools.resolver', FilePoolTopologyResolver::class);
+        $this->app['config']->set('efficient-queues.pools.refresh_seconds', 0.1);
+        $this->app['config']->set('efficient-queues.tests.pool_topology_path', $this->poolTopologyPath);
+        file_put_contents($this->poolTopologyPath, json_encode(array(
+            array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 1),
+            array('name' => 'beta', 'connection' => 'database', 'queue' => 'beta', 'workers' => 1),
+        )));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--max-time' => 20)));
+        }
+
+        $layout = $this->waitForProcessLayout($masterPid, 2, 8);
+        $this->assertCount(2, $layout['workers']);
+        Bus::dispatch((new RecordingJob($this->outputPath))->onQueue('alpha'));
+        $this->assertTrue($this->waitForOutputCount(1, 8));
+        Bus::dispatch((new RecordingJob($this->outputPath))->onQueue('beta'));
+        $this->assertTrue($this->waitForOutputCount(2, 8));
+        posix_kill($masterPid, SIGTERM);
+        $waitStatus = 0;
+        pcntl_waitpid($masterPid, $waitStatus);
+        $status = pcntl_wifexited($waitStatus) ? pcntl_wexitstatus($waitStatus) : 1;
+        $master = $this->telemetry()->table('efficient_queue_masters')->first();
+
+        $this->assertSame(0, $status);
+        $this->assertCount(2, $this->outputLines());
+        $this->assertSame(2, (int) $master->worker_count);
+        $this->assertCount(2, json_decode($master->pools, true));
+        $this->assertEqualsCanonicalizing(
+            array('alpha', 'beta'),
+            $this->telemetry()->table('efficient_queue_job_runs')->pluck('pool_name')->all()
+        );
+        $this->assertSame(1, $this->telemetry()->table('efficient_queue_masters')->count());
+    }
+
+    public function testInvalidDynamicTopologyKeepsTheLastValidPoolsRunning()
+    {
+        $this->app['config']->set('efficient-queues.pools.resolver', FilePoolTopologyResolver::class);
+        $this->app['config']->set('efficient-queues.pools.refresh_seconds', 0.1);
+        $this->app['config']->set('efficient-queues.tests.pool_topology_path', $this->poolTopologyPath);
+        file_put_contents($this->poolTopologyPath, json_encode(array(
+            array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 1),
+        )));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--max-time' => 20)));
+        }
+
+        $status = 0;
+        try {
+            $layout = $this->waitForProcessLayout($masterPid, 1, 8);
+            $this->assertCount(1, $layout['workers']);
+            file_put_contents($this->poolTopologyPath, '{invalid');
+            usleep(400000);
+            $layout = $this->processLayout($masterPid);
+            $this->assertCount(1, $layout['workers']);
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
+        }
+    }
+
+    public function testDynamicScaleDownDrainsAStartedJobWithoutInterruptingIt()
+    {
+        $this->configureDynamicPools(array(
+            array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 1),
+        ));
+        Bus::dispatch((new BlockingJob($this->outputPath, $this->releasePath))->onQueue('alpha'));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--max-time' => 30)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 8));
+            $layout = $this->waitForProcessLayout($masterPid, 1, 8);
+            $workerPid = $layout['workers'][0];
+
+            $this->writePoolTopology(array(
+                array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 0),
+            ));
+            usleep(500000);
+
+            $this->assertTrue($this->processExists($workerPid), 'A busy worker was killed during scale down.');
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForProcessesToDisappear(array($workerPid), 8));
+            $this->assertTrue($this->processExists($masterPid), 'Scale down restarted the master.');
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+            $this->assertSame(array('started', 'finished'), array_map(function ($line) {
+                return explode('|', $line)[0];
+            }, $this->outputLines()));
+        } finally {
+            @touch($this->releasePath);
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
+        }
+    }
+
+    public function testDynamicPoolsSurviveObserverReplacement()
+    {
+        $this->configureDynamicPools(array(
+            array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 1),
+        ));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--max-time' => 30)));
+        }
+
+        $status = 0;
+        try {
+            $layout = $this->waitForProcessLayout($masterPid, 1, 8);
+            $observerPid = $layout['observers'][0];
+            posix_kill($observerPid, SIGKILL);
+            $layout = $this->waitForObserverReplacement($masterPid, $observerPid, 1, 8);
+            $this->assertCount(1, $layout['workers']);
+            $this->assertCount(1, $layout['observers']);
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
+        }
+    }
+
+    public function testZeroShutdownGraceNeverForceKillsAStartedJob()
+    {
+        $this->app['config']->set('efficient-queues.process.shutdown_grace_seconds', 0);
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--max-time' => 30)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 8));
+            posix_kill($masterPid, SIGTERM);
+            sleep(4);
+            $this->assertTrue($this->processExists($masterPid), 'Unlimited drain force-killed the active job.');
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+            $this->assertStringStartsWith('finished|', $this->outputLines()[1]);
+        } finally {
+            @touch($this->releasePath);
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
+        }
+    }
+
+    private function configureDynamicPools(array $pools)
+    {
+        $this->app['config']->set('efficient-queues.pools.resolver', FilePoolTopologyResolver::class);
+        $this->app['config']->set('efficient-queues.pools.refresh_seconds', 0.1);
+        $this->app['config']->set('efficient-queues.tests.pool_topology_path', $this->poolTopologyPath);
+        $this->writePoolTopology($pools);
+    }
+
+    private function writePoolTopology(array $pools)
+    {
+        file_put_contents($this->poolTopologyPath, json_encode($pools), LOCK_EX);
+    }
+
+    private function waitForOutputPrefix($prefix, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            foreach ($this->outputLines() as $line) {
+                if (strpos($line, $prefix) === 0) {
+                    return true;
+                }
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
+    private function waitForOutputCount($count, $timeoutSeconds)
+    {
+        $deadline = microtime(true) + $timeoutSeconds;
+        do {
+            if (count($this->outputLines()) >= $count) {
+                return true;
+            }
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
     private function runWorker(array $overrides)
     {
         return Artisan::call('queue:cow-work', array_merge(array(
@@ -438,7 +660,8 @@ class ProcessLifecycleTest extends TestCase
         foreach ($children as $childPid) {
             $childPid = (int) $childPid;
             $command = str_replace("\0", ' ', (string) @file_get_contents('/proc/' . $childPid . '/cmdline'));
-            if (strpos($command, 'efficient-queue: slot ') !== false) {
+            if (strpos($command, 'efficient-queue: slot ') !== false ||
+                preg_match('/efficient-queue: [^ ]+ slot \d+/', $command)) {
                 $layout['workers'][] = $childPid;
             } elseif (strpos($command, 'efficient-queue: observer') !== false) {
                 $layout['observers'][] = $childPid;

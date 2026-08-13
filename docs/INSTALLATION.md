@@ -15,7 +15,7 @@ The command needs CLI PHP. Alpine and Debian images often require explicitly ena
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:^0.1
+composer require facum/laravel-efficient-queues:^0.2
 php artisan vendor:publish --tag=efficient-queues-config
 php artisan vendor:publish --tag=efficient-queues-migrations
 ```
@@ -96,6 +96,8 @@ stopwaitsecs=120
 ```
 
 Keeping both `numprocs=16` and `--workers=16` creates 256 slots and 16 zygotes.
+
+For dynamic pools, configure a `PoolTopologyResolver` under `efficient-queues.pools.resolver` and omit `--queue` and `--workers` from the process-manager command. The observer performs the first resolution after fork; no slots start until it returns a valid topology.
 
 ## 8. Canary
 

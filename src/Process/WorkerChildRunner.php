@@ -26,10 +26,19 @@ class WorkerChildRunner
         $this->optionsFactory = $optionsFactory;
     }
 
-    public function run($masterId, $slot, CommandOptions $commandOptions, IpcChannel $channel)
+    public function run($masterId, $slot, CommandOptions $commandOptions, IpcChannel $channel, $pool = null)
     {
-        $this->setProcessTitle('efficient-queue: slot ' . $slot);
-        $this->dispatch(new ChildBooting($masterId, $slot, getmypid()));
+        $this->setProcessTitle($pool
+            ? 'efficient-queue: ' . $pool . ' slot ' . $slot
+            : 'efficient-queue: slot ' . $slot);
+        $this->dispatch(new ChildBooting(
+            $masterId,
+            $slot,
+            getmypid(),
+            $pool,
+            $commandOptions->get('connection'),
+            $commandOptions->get('queue')
+        ));
 
         $state = array(
             'started' => false,
@@ -111,7 +120,7 @@ class WorkerChildRunner
                 'slot' => $slot,
                 'status' => $exitStatus,
             ));
-            $this->dispatch(new ChildFinished($masterId, $slot, getmypid(), $exitStatus));
+            $this->dispatch(new ChildFinished($masterId, $slot, getmypid(), $exitStatus, $pool));
 
             return $exitStatus;
         } catch (\Throwable $exception) {

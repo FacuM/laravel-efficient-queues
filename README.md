@@ -9,7 +9,7 @@ A Linux-only, copy-on-write, fork-per-job replacement for Laravel's `queue:work`
 
 Efficient Queues boots Laravel once, seals that process as a connection-free zygote, and forks one disposable child for each job attempt. Children share the parent's immutable pages until they write to them, so a large fleet does not pay the full framework memory cost once per worker. A separate observer child records telemetry and powers the included dashboard without allowing the zygote to connect to a database or broker.
 
-> **Release status:** `v0.1.0` is a prerelease. Use it first on an isolated worker pool, keep strict fork safety enabled, and validate your own jobs and extensions under load.
+> **Release status:** `v0.2.0` is a prerelease. Use it first on an isolated worker pool, keep strict fork safety enabled, and validate your own jobs and extensions under load.
 
 ## Why this exists
 
@@ -34,6 +34,7 @@ Every job still gets process isolation. Each child begins as a copy-on-write vie
 - Runs exactly one job attempt in each disposable child process.
 - Keeps job reservation and all external connections out of the parent process.
 - Supports native `queue:work` options plus `--workers` and newline-delimited `--json` events.
+- Supports observer-resolved dynamic queue pools without allowing the master to open application connections.
 - Handles signals, `queue:restart`, max jobs, max time, and empty-queue shutdown.
 - Reaps and replaces crashed workers/observers and backs off boundedly on queue connection loss.
 - Classifies processed, released, failed, timed-out, crashed, and fatal attempts.
@@ -57,7 +58,7 @@ Windows is not supported. macOS can run the worker, but precise PSS measurement 
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:^0.1
+composer require facum/laravel-efficient-queues:^0.2
 php artisan vendor:publish --tag=efficient-queues-config
 php artisan vendor:publish --tag=efficient-queues-migrations
 php artisan migrate
@@ -144,6 +145,27 @@ Register it in `config/efficient-queues.php`:
 ```
 
 A preloader builds memory. It must not open database, Redis, HTTP, SQS, Beanstalkd, MongoDB, or remote log connections.
+
+## Dynamic queue pools
+
+Applications that need isolated, live capacity per queue can implement `PoolTopologyResolver`. The resolver is constructed and called only in the observer after `fork()`, so it may safely query application storage:
+
+```php
+class ApplicationPoolResolver implements \FacuM\EfficientQueues\Contracts\PoolTopologyResolver
+{
+    public function resolve()
+    {
+        return array(
+            array('name' => 'critical', 'connection' => 'redis', 'queue' => 'critical', 'workers' => 4),
+            array('name' => 'default', 'connection' => 'redis', 'queue' => 'default', 'workers' => 2),
+        );
+    }
+}
+```
+
+Configure `pools.resolver` and `pools.refresh_seconds`, then start one master without `--workers`. A pool update is atomic. Increasing a count creates slots; decreasing it stops idle children and lets active attempts finish before retiring them. The last valid topology survives resolver or observer failure.
+
+Dynamic pools reject `--once` and `--stop-when-empty*`. Other worker options remain global and are inherited by every pool.
 
 ## Fork sanitizers
 
@@ -243,7 +265,9 @@ stderr_logfile=/dev/stderr
 | `workers` | `1` | Concurrent one-job slots. |
 | `fork_safety.strict` | `true` | Reject unsafe inherited state. |
 | `fork_safety.maximum_parent_private_delta_mb` | `64` | Drain a parent that dirties too much memory. |
-| `process.shutdown_grace_seconds` | `90` | Delay before remaining children receive `SIGKILL`. |
+| `pools.resolver` | `null` | Observer-only dynamic pool topology resolver. |
+| `pools.refresh_seconds` | `5` | Dynamic topology refresh interval. |
+| `process.shutdown_grace_seconds` | `90` | Delay before remaining children receive `SIGKILL`; `0` drains without forced termination. |
 | `process.connection_failure_backoff_seconds` | `1` | First per-slot delay after queue connection loss. |
 | `process.connection_failure_backoff_max_seconds` | `30` | Maximum exponential reconnect delay. |
 | `telemetry.enabled` | `true` | Persist observer events. |
