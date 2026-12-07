@@ -64,7 +64,7 @@ php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --on
 
 ### Dynamic pools
 
-Configure the isolated application's resolver to return one pool with `connection` set to `redis`, `queue` to `efficient-queues-smoke`, and `workers` to `1`. Put the representative job on that queue and start the master in the foreground:
+Configure the isolated application's resolver to return one pool with `name` set to `smoke`, `connection` to `redis`, `queue` to `efficient-queues-smoke`, and `workers` to `1`. Put the representative job on that queue and start the master in the foreground:
 
 ```bash
 php artisan queue:cow-work --json
@@ -80,22 +80,39 @@ Set the process manager to one master per static pool and give that master the d
 
 Keep the previous deployment and Composer lockfile, and back up the telemetry database before changing its schema. Apply pending migrations on the same telemetry connection using the migration path above for a dedicated database. Follow the [deployment sequence](OPERATIONS.md#deploys), then verify the replacement master and a successful attempt before increasing capacity.
 
-An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep that schema when rolling the package back to 0.2. A schema rollback to the 0.1 shape removes pool metadata, so use the verified pool migration and keep a backup. If your app published the 0.2 pool migration, Laravel can use that copy during rollback. Its original `down()` drops `pool_name` while an index still references it, which fails on SQLite. Publishing again without `--force` leaves the old file in place. Before rolling back the schema from a newer package build, compare the app copy with the installed package's corrected migration:
+An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep the schema when rolling back only the package to 0.2.
+
+### Rehearse a SQLite schema rollback
+
+A schema rollback to the 0.1 shape removes pool metadata. The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup, with its workers stopped. Use the corrected migration from the newer package build, which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
+
+If you use published copies, compare the file in the directory your deployment actually migrates. This example uses the dedicated telemetry path from above:
 
 ```bash
 migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php
-diff -u "database/migrations/$migration" \
+published_dir=database/migrations/telemetry
+diff -u "$published_dir/$migration" \
     "vendor/facum/laravel-efficient-queues/database/migrations/$migration"
 ```
 
-Apply the index-drop correction to the app copy while keeping any local changes. Rehearse the rollback on a database backup. Avoid force-publishing all migrations.
+Use the corrected published file with any local changes preserved. For a vendor-only installation, put the corrected file from the newer build in a scratch directory in the disposable app, such as `database/rollback`. Keep the original filename so Laravel can find the migration's record. Leave the tagged vendor files untouched. Point Artisan directly at the corrected file:
+
+```bash
+migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php
+rollback_file="database/rollback/$migration"
+php artisan migrate:status --path="$rollback_file"
+# Run only after confirming this is the most recently applied migration.
+php artisan migrate:rollback --step=1 --path="$rollback_file"
+```
+
+Use the actual published file for `rollback_file` if your app manages the migration. Add `--database=telemetry` to both commands when that connection holds the schema and migration records. Check the latest entry in that connection's migration history before running the single-step rollback. If another migration was applied later, plan that rollback order separately. After the rehearsal, confirm the pool columns are gone and the remaining telemetry rows are intact before repeating the procedure in a deployment.
 
 ## Command mapping
 
 | Native option | COW behavior |
 | --- | --- |
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
-| `--once` | One slot. Exits after one attempt or an empty check. |
+| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance or a paused queue prevents the check. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
