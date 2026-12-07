@@ -71,6 +71,44 @@ class TelemetryStoreTest extends TestCase
         $response->assertJsonPath('recent_jobs.0.job_name', 'App\\Jobs\\ReportJob');
     }
 
+    public function testPoolMigrationRepairsAndResumesAfterAnIndexWasDropped()
+    {
+        $migration = new \AddPoolFieldsToEfficientQueueTelemetryTables();
+        $table = 'efficient_queue_job_runs';
+        Schema::table($table, function ($blueprint) {
+            $blueprint->dropIndex(array('pool_name'));
+        });
+        $this->assertTrue(Schema::hasColumn($table, 'pool_name'));
+
+        $migration->up();
+        $this->assertTrue(Schema::hasIndex($table, array('pool_name')));
+        Schema::table($table, function ($blueprint) {
+            $blueprint->dropIndex(array('pool_name'));
+        });
+        $migration->down();
+        $migration->down();
+        $this->assertFalse(Schema::hasColumn($table, 'pool_name'));
+        $migration->up();
+        $this->assertTrue(Schema::hasIndex($table, array('pool_name')));
+    }
+
+    public function testFreshTelemetryCanRecordPoolDataAfterTheCreateMigration()
+    {
+        $migration = new \CreateEfficientQueueTelemetryTables();
+        $migration->down();
+        $migration->up();
+
+        $store = $this->app->make(TelemetryStoreFactory::class)->make();
+        $events = $this->events();
+        foreach ($events as &$event) {
+            $event['payload']['pool'] = 'critical';
+        }
+        unset($event);
+        $store->persist($events);
+
+        $this->assertSame('critical', $store->snapshot(20)['recent_jobs'][0]['pool_name']);
+    }
+
     public function testFleetSummaryIsIndependentOfDashboardRowLimits()
     {
         $db = $this->app['db']->connection('sqlite');
