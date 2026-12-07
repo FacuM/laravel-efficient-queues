@@ -7,9 +7,11 @@ Choose a patched Laravel 12 or 13 release and a compatible PHP version. See [Com
 ```bash
 php -r '
 $required = [
-    "pcntl_fork", "pcntl_waitpid", "pcntl_signal", "pcntl_signal_get_handler",
-    "pcntl_sigprocmask", "pcntl_async_signals", "posix_getpid", "posix_kill",
-    "stream_socket_pair",
+    "pcntl_fork", "pcntl_waitpid", "pcntl_get_last_error",
+    "pcntl_wifexited", "pcntl_wexitstatus", "pcntl_wifsignaled", "pcntl_wtermsig",
+    "pcntl_signal", "pcntl_signal_get_handler", "pcntl_sigprocmask",
+    "pcntl_async_signals", "pcntl_alarm",
+    "posix_getpid", "posix_getppid", "posix_kill", "stream_socket_pair",
 ];
 $missing = array_filter($required, function ($name) { return !function_exists($name); });
 foreach ($missing as $name) {
