@@ -15,6 +15,7 @@ class WorkerQueueProbe extends QueueManager
     private $startedAt;
     private $outcome;
     private $defaultQueue;
+    private $customPopReturnedNull = false;
 
     public function __construct($application, QueueManager $manager, $queue)
     {
@@ -28,6 +29,7 @@ class WorkerQueueProbe extends QueueManager
         $connection = $this->manager->connection($name);
         $this->emptyQueues = array();
         $this->outcome = null;
+        $this->customPopReturnedNull = false;
         $this->startedAt = microtime(true);
         $this->defaultQueue = $this->app['config']->get('queue.connections.' . ($name ?: $this->getDefaultDriver()) . '.queue');
 
@@ -54,7 +56,10 @@ class WorkerQueueProbe extends QueueManager
         // A callback can reject an otherwise successful read by throwing after it.
         $worker::popUsing($name, function (...$arguments) use ($callback) {
             try {
-                return $callback(...$arguments);
+                $job = $callback(...$arguments);
+                $this->customPopReturnedNull = $job === null;
+
+                return $job;
             } catch (\Throwable $exception) {
                 $this->outcome = 'error';
                 throw $exception;
@@ -129,5 +134,10 @@ class WorkerQueueProbe extends QueueManager
     public function outcome()
     {
         return $this->outcome;
+    }
+
+    public function customPopReturnedNull()
+    {
+        return $this->customPopReturnedNull;
     }
 }

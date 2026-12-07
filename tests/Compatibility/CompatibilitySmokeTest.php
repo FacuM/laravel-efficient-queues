@@ -281,17 +281,16 @@ class CompatibilitySmokeTest extends TestCase
     public function testCustomPopMustReadTheQueueBeforeItCanConfirmEmpty()
     {
         foreach (array(
-            array(function () { return Queue::connection('sync')->pop('default'); }, 'once_skipped', 'max_time'),
-            array(function () { return app('queue')->connection('sync')->pop(); }, 'once_skipped', 'max_time'),
+            array(function () { return Queue::connection('sync')->pop('default'); }, 'once_skipped', 'max_time', true),
+            array(function () { return app('queue')->connection('sync')->pop(); }, 'once_skipped', 'max_time', true),
             array(function ($pop, $queue) { return $pop($queue); }, 'once_completed', 'queue_empty'),
-            array(function () { return null; }, 'once_skipped', 'max_time'),
+            array(function () { return null; }, 'once_skipped', 'max_time', true, array('--stop-when-empty-for' => 1)),
             array(function ($pop, $queue) {
                 $pop($queue);
                 throw new RuntimeException('Custom pop aborted after its read.');
             }, 'fatal', 'max_time'),
         ) as $case) {
-            list($callback, $once, $stop) = $case;
-            $this->assertCustomPopOutcome($callback, $once, $stop);
+            $this->assertCustomPopOutcome(...$case);
         }
     }
 
@@ -318,7 +317,13 @@ class CompatibilitySmokeTest extends TestCase
         }, 'once_completed', 'queue_empty');
     }
 
-    private function assertCustomPopOutcome(callable $pop, $once, $stop)
+    private function assertCustomPopOutcome(
+        callable $pop,
+        $once,
+        $stop,
+        $unconfirmed = false,
+        array $stopOptions = array('--stop-when-empty' => true)
+    )
     {
         $worker = $this->app['queue.worker'];
         if (!method_exists($worker, 'popUsing')) {
@@ -338,11 +343,16 @@ class CompatibilitySmokeTest extends TestCase
             $output = $kernel->output();
             $this->assertSame($once === 'fatal' ? 1 : 0, $exit, $output);
             $this->assertNotFalse(strpos($output, '"reason":"' . $once . '"'), $output);
+            $this->assertSame(0, substr_count($output, '"code":"unconfirmed_custom_pop"'), $output);
 
-            $exit = $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true));
+            $exit = $kernel->call('queue:cow-work', $args + $stopOptions);
             $output = $kernel->output();
             $this->assertSame(0, $exit, $output);
             $this->assertNotFalse(strpos($output, '"reason":"' . $stop . '"'), $output);
+            $this->assertSame($unconfirmed ? 1 : 0, substr_count($output, '"code":"unconfirmed_custom_pop"'), $output);
+            if ($unconfirmed) {
+                $this->assertLessThanOrEqual(3, substr_count($output, '"type":"worker_spawned"'), $output);
+            }
         } finally {
             $worker::popUsing($name, null);
             $worker->setName(null);

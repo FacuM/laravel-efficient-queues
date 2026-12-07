@@ -364,13 +364,17 @@ class WorkerChildRunner
 
     private function reportEmptyProbe(IpcChannel $channel, $masterId, $slot, array &$state)
     {
-        if ($state['queue_probe']->outcome() === 'error' && !$state['empty_reported']) {
+        if ($state['empty_reported']) {
+            return;
+        }
+        $probe = $state['queue_probe'];
+        if ($probe->outcome() === 'error') {
             $state['empty_reported'] = $channel->send('worker_read_failed');
             return;
         }
-        $startedAt = $state['queue_probe']->emptySince();
-        if ($state['empty_reported'] || $state['started'] ||
-            $startedAt === null || $state['stopped_for_empty'] === false) {
+        $startedAt = $probe->emptySince();
+        if ($state['started'] || $state['stopped_for_empty'] === false ||
+            ($startedAt === null && !$probe->customPopReturnedNull())) {
             return;
         }
 
@@ -383,6 +387,11 @@ class WorkerChildRunner
                 }
                 return;
             }
+        }
+
+        if ($startedAt === null) {
+            $state['empty_reported'] = $channel->send('worker_empty_unconfirmed');
+            return;
         }
 
         $state['empty_reported'] = $channel->send('worker_empty', array(
