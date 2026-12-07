@@ -45,6 +45,7 @@ class ObserverRunner
         $lastPoolRefresh = 0;
         $restartBaseline = null;
         $hasRestartBaseline = false;
+        $sentRestartBaseline = false;
         $pendingRestart = null;
         $queueContext = array();
         $flushInterval = max(0.01, ((int) $this->config('telemetry.flush_interval_milliseconds', 250)) / 1000);
@@ -96,15 +97,19 @@ class ObserverRunner
                 try {
                     $restartValue = $this->application->make('cache')->get('illuminate:queue:restart');
                     if (!$hasRestartBaseline) {
-                        $hasRestartBaseline = $channel->send('restart_baseline', array('value' => $restartValue));
                         $restartBaseline = $restartValue;
-                    } elseif ($restartValue !== null && $restartValue != $restartBaseline) {
+                        $hasRestartBaseline = true;
+                    } elseif ($pendingRestart === null && $restartValue !== null && $restartValue != $restartBaseline) {
                         $pendingRestart = $restartValue;
                     }
                 } catch (\Throwable $exception) {
                     // A failed cache read cannot establish or change the baseline.
                 }
-                if ($pendingRestart !== null && $channel->send('restart_requested', array('current' => $pendingRestart))) {
+                if ($hasRestartBaseline && !$sentRestartBaseline) {
+                    $sentRestartBaseline = $channel->send('restart_baseline', array('value' => $restartBaseline));
+                }
+                if ($sentRestartBaseline && $pendingRestart !== null &&
+                    $channel->send('restart_requested', array('current' => $pendingRestart))) {
                     $restartBaseline = $pendingRestart;
                     $pendingRestart = null;
                 }

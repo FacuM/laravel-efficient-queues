@@ -38,7 +38,7 @@ class LifecycleJob implements ShouldQueue
         }
 
         if ($this->mode === 'nested-fail') {
-            \Illuminate\Support\Facades\Bus::dispatchSync(new RecordingJob($this->outputPath));
+            \Illuminate\Support\Facades\Queue::connection('sync')->push(new RecordingJob($this->outputPath));
             throw new \RuntimeException('The queued job failed after synchronous work.');
         }
 

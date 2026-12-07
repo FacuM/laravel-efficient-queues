@@ -80,6 +80,65 @@ class CompatibilitySmokeTest extends TestCase
         $this->assertSame(3, $native->maxTries);
     }
 
+    public function testMaintenanceBlocksEmptyProbesUnlessForced()
+    {
+        $probePath = tempnam(sys_get_temp_dir(), 'efficient-queues-compat-probe-');
+        $this->app['queue']->addConnector('empty-probe', function () use ($probePath) {
+            return new class($probePath) extends CompatibilityDisconnectingQueueConnector {
+                private $path;
+
+                public function __construct($path)
+                {
+                    $this->path = $path;
+                }
+
+                public function connect(array $config)
+                {
+                    return new class($this->path) extends CompatibilityDisconnectingQueue {
+                        private $path;
+
+                        public function __construct($path)
+                        {
+                            $this->path = $path;
+                        }
+
+                        public function pop($queue = null, $index = 0)
+                        {
+                            file_put_contents($this->path, "pop\n", FILE_APPEND | LOCK_EX);
+                            return null;
+                        }
+                    };
+                }
+            };
+        });
+        $this->app['config']->set('queue.connections.empty-probe', array(
+            'driver' => 'empty-probe', 'queue' => 'default',
+        ));
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $options = array(
+            'connection' => 'empty-probe',
+            '--sleep' => 0,
+            '--stop-when-empty-for' => 1,
+            '--max-time' => 3,
+            '--json' => true,
+            '--no-interaction' => true,
+        );
+
+        try {
+            $kernel->call('down');
+            $this->assertSame(0, $kernel->call('queue:cow-work', $options));
+            $this->assertSame('', file_get_contents($probePath));
+            $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'));
+
+            $this->assertSame(0, $kernel->call('queue:cow-work', $options + array('--force' => true)));
+            $this->assertNotSame('', file_get_contents($probePath));
+            $this->assertNotFalse(strpos($kernel->output(), '"reason":"queue_empty"'));
+        } finally {
+            $kernel->call('up');
+            @unlink($probePath);
+        }
+    }
+
     public function testLostQueueConnectionUsesBoundedRestartsAcrossLaravelVersions()
     {
         $this->app['queue']->addConnector('disconnecting', function () {

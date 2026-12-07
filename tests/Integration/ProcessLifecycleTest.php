@@ -130,22 +130,84 @@ class ProcessLifecycleTest extends TestCase
         $pid = pcntl_fork();
         $this->assertNotSame(-1, $pid);
         if ($pid === 0) {
-            exit($this->runWorker(array('--stop-when-empty-for' => 1, '--sleep' => 2, '--max-time' => 8)));
+            exit($this->runWorker(array('--stop-when-empty-for' => 1, '--sleep' => 2, '--max-time' => 17)));
         }
 
         $status = 0;
         try {
             $this->assertTrue($this->waitForOutputPrefix('first-probe', 5));
             Bus::dispatch(new RecordingJob($this->outputPath));
-            $this->assertTrue($this->waitForExit($pid, $status, 10));
+            $this->assertTrue($this->waitForExit($pid, $status, 20));
             $this->assertSame(0, pcntl_wexitstatus($status));
             $this->assertCount(2, $this->outputLines());
             $this->assertSame(0, $this->app['db']->table('jobs')->count());
+            $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
         } finally {
             if ($this->processExists($pid)) {
                 posix_kill($pid, SIGKILL);
                 pcntl_waitpid($pid, $status);
             }
+        }
+    }
+
+    public function testMaintenanceDoesNotCountAsEmptyAndForceProcessesTheJob()
+    {
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        Artisan::call('down');
+        try {
+            $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--max-time' => 3));
+
+            $this->assertSame(0, $status, Artisan::output());
+            $job = $this->app['db']->table('jobs')->first();
+            $this->assertNotNull($job);
+            $this->assertNull($job->reserved_at);
+            $this->assertSame(0, (int) $job->attempts);
+            $this->assertSame('max_time', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+
+            $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--max-jobs' => 1, '--force' => true));
+
+            $this->assertSame(0, $status, Artisan::output());
+            $this->assertCount(1, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        } finally {
+            Artisan::call('up');
+        }
+    }
+
+    public function testEverySlotChecksAgainAfterTheEmptyDeadline()
+    {
+        $idleEvent = 'Illuminate\\Queue\\Events\\WorkerIdle';
+        if (!class_exists($idleEvent)) {
+            $this->markTestSkipped('This test coordinates an idle probe through Laravel WorkerIdle events.');
+        }
+        $path = $this->outputPath;
+        $completed = $this->releasePath;
+        $events = $this->app['events'];
+        $events->listen(ChildBooting::class, function ($event) use ($events, $idleEvent, $path, $completed) {
+            $slot = $event->slot;
+            $events->listen($idleEvent, function () use ($path, $slot, $completed) {
+                file_put_contents($path, $slot . '|' . microtime(true) . PHP_EOL, FILE_APPEND | LOCK_EX);
+                if ($slot === 2) {
+                    $probes = preg_grep('/^2\|/', file($path, FILE_IGNORE_NEW_LINES));
+                    if (count($probes) === 2) {
+                        usleep(1500000);
+                        Bus::dispatch(new RecordingJob($completed));
+                    }
+                }
+            });
+        });
+
+        $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--workers' => 2, '--max-time' => 8));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertFileExists($completed);
+        $this->assertCount(1, file($completed, FILE_IGNORE_NEW_LINES));
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $probes = $this->parsedOutputLines();
+        $firstRound = max((float) $probes[1][0][1], (float) $probes[2][0][1]);
+        foreach ($probes as $slotProbes) {
+            $this->assertGreaterThanOrEqual($firstRound + 1, (float) end($slotProbes)[1]);
         }
     }
 
@@ -275,6 +337,26 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame(LifecycleJob::class, $runs[0]->job_name);
         $this->assertSame('failed', $runs[0]->status);
         $this->assertCount(2, $this->outputLines());
+    }
+
+    public function testAnEarlierBeforeJobListenerStillCountsTheReservedAttempt()
+    {
+        $this->app['events']->listen(\Illuminate\Queue\Events\JobProcessing::class, function () {
+            throw new \RuntimeException('Configured listener rejected the queued job.');
+        });
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertCount(0, $this->outputLines());
+        $jobs = $this->app['db']->table('jobs')->get();
+        $this->assertCount(1, $jobs);
+        $this->assertNull($jobs[0]->reserved_at);
+        $this->assertSame(0, (int) $jobs[0]->attempts);
     }
 
     public function testAJobTimeoutIsReportedBeforeTheChildExits()
@@ -535,7 +617,10 @@ class ProcessLifecycleTest extends TestCase
             touch($release);
             $this->assertTrue($this->waitForProcessesToDisappear(array($child), 5));
             $this->assertCount(1, $this->outputLines());
-            $this->assertSame(1, $this->app['db']->table('jobs')->count());
+            $jobs = $this->app['db']->table('jobs')->get();
+            $this->assertCount(1, $jobs);
+            $this->assertNull($jobs[0]->reserved_at);
+            $this->assertSame(0, (int) $jobs[0]->attempts);
         } finally {
             @touch($release);
             if (!empty($child) && $this->processExists($child)) {

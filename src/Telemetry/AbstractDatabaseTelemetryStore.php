@@ -41,7 +41,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
         $timestamp = $this->databaseTimestamp(isset($event['timestamp']) ? $event['timestamp'] : null);
 
         if ($type === 'master_started') {
-            $started = $this->databaseTimestamp($this->value($payload, 'started_at', $timestamp));
+            $started = isset($payload['started_at']) ? $this->databaseTimestamp($payload['started_at']) : $timestamp;
             $this->upsert($this->table('masters'), array('id' => $payload['master_id']), array(
                 'host' => $this->value($payload, 'host'),
                 'pid' => $this->value($payload, 'pid'),

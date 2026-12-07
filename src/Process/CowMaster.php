@@ -131,6 +131,7 @@ class CowMaster
             return;
         }
 
+        $this->discardEarlyEmptyProbes();
         $workerCount = $this->options->bool('once') ? 1 : $this->options->integer('workers', 1);
         $poolName = $this->options->get('name', 'default');
         for ($slot = 1; $slot <= $workerCount; $slot++) {
@@ -234,7 +235,7 @@ class CowMaster
             'channel' => new IpcChannel($pair[0], $this->maximumEventBytes()),
             'started' => false,
             'finished' => false,
-            'empty' => false,
+            'empty_probe_at' => null,
             'connection_lost' => false,
             'spawned_at' => microtime(true),
             'run_id' => null,
@@ -360,7 +361,9 @@ class CowMaster
                 }
                 $this->report($event['type'], $event['payload']);
             } elseif ($event['type'] === 'worker_empty') {
-                $slot['empty'] = true;
+                $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
+                    ? (float) $event['payload']['probe_started_at']
+                    : null;
             } elseif ($event['type'] === 'worker_connection_lost') {
                 if (!$this->shutdownRequested && !$slot['retiring']) {
                     $slot['connection_lost'] = true;
@@ -495,8 +498,13 @@ class CowMaster
             ? 'connection_lost'
             : ($slot['finished'] ? 'completed' : ($slot['started'] ? 'crashed' : 'exited'));
 
-        if ($this->options->bool('stop_when_empty') && !$slot['started'] && $exitCode === 0) {
-            $this->emptySlots[$slot['key']] = $slot['generation'];
+        if (!$this->shutdownRequested && $this->options->bool('stop_when_empty') && !$slot['started']) {
+            if ($exitCode === 0 && $slot['empty_probe_at'] !== null) {
+                $this->emptySlots[$slot['key']] = $slot['empty_probe_at'];
+            } else {
+                $this->emptySlots = array();
+                $this->emptySince = null;
+            }
         }
 
         if ($slot['started'] && !$slot['finished'] && $slot['run_id']) {
@@ -543,7 +551,9 @@ class CowMaster
         }
 
         $workerCount = $this->options->integer('workers', 1);
-        if ($this->options->bool('stop_when_empty') && count($this->emptySlots) >= $workerCount && !$this->hasActiveJobs()) {
+        $this->discardEarlyEmptyProbes();
+        if (!$this->paused && !$this->shutdownRequested && $this->options->bool('stop_when_empty') &&
+            count($this->emptySlots) >= $workerCount && !$this->hasActiveJobs()) {
             if ($this->emptySince === null) {
                 $this->emptySince = microtime(true);
             }
@@ -563,6 +573,23 @@ class CowMaster
         $maximumJobs = $this->options->integer('max_jobs');
         if ($maximumJobs > 0 && $this->jobsStarted >= $maximumJobs && !$this->slots) {
             $this->requestShutdown('max_jobs');
+        }
+    }
+
+    private function discardEarlyEmptyProbes()
+    {
+        $interval = $this->options->integer('stop_when_empty_for');
+        if ($interval <= 0 || $this->emptySince === null) {
+            return;
+        }
+
+        $deadline = $this->emptySince + $interval;
+        if (microtime(true) >= $deadline) {
+            foreach ($this->emptySlots as $slot => $probedAt) {
+                if ($probedAt < $deadline) {
+                    unset($this->emptySlots[$slot]);
+                }
+            }
         }
     }
 
@@ -819,6 +846,10 @@ class CowMaster
         if ($signal !== null) {
             $this->pauseSignal = null;
             $this->paused = $signal === SIGUSR2;
+            if ($this->paused) {
+                $this->emptySlots = array();
+                $this->emptySince = null;
+            }
             $this->signalWorkers($signal);
             $this->report($this->paused ? 'master_paused' : 'master_resumed', array());
         }

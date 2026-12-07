@@ -110,6 +110,23 @@ class TelemetryStoreTest extends TestCase
         $this->assertSame('2026-08-07 08:00:00', $master['heartbeat_at']);
     }
 
+    public function testMasterStartFallbackKeepsTheEventTimeInUtc()
+    {
+        $originalZone = date_default_timezone_get();
+        date_default_timezone_set('America/Argentina/Buenos_Aires');
+        try {
+            $store = $this->app->make(TelemetryStoreFactory::class)->make();
+            $store->persist(array($this->events()[0]));
+            $master = $store->snapshot()['masters'][0];
+
+            $this->assertSame('2026-08-07 07:00:00', $master['started_at']);
+            $this->assertSame($master['started_at'], $master['created_at']);
+            $this->assertSame($master['started_at'], $master['heartbeat_at']);
+        } finally {
+            date_default_timezone_set($originalZone);
+        }
+    }
+
     public function testItPrunesExpiredHistory()
     {
         $store = $this->app->make(TelemetryStoreFactory::class)->make();
