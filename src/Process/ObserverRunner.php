@@ -145,15 +145,16 @@ class ObserverRunner
             return null;
         }
 
-        // Laravel writes a Unix timestamp. A missing cache key is a valid baseline.
-        if ($value === null || (is_int($value) && $value >= 0)) {
+        // Laravel writes a Unix timestamp.
+        if (is_int($value) && $value >= 0) {
             return array('value' => $value);
         }
         if (is_string($value) && (string) (int) $value === $value && (int) $value >= 0) {
             return array('value' => (int) $value);
         }
 
-        return null;
+        // The read succeeded, but there is no valid marker. Only a failed read returns null.
+        return array('value' => null);
     }
 
     private function resolveStore(IpcChannel $channel)

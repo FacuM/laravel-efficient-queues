@@ -415,7 +415,9 @@ class CowMaster
                     $this->requestShutdown('queue_restart');
                 }
             } elseif ($event['type'] === 'restart_requested') {
-                $this->requestShutdown('queue_restart');
+                if (isset($payload['current']) && $payload['current'] !== $this->restartBaseline) {
+                    $this->requestShutdown('queue_restart');
+                }
             } elseif ($event['type'] === 'observer_error') {
                 $this->report('warning', $payload);
             } elseif ($event['type'] === 'pool_topology' && $this->dynamicPools) {

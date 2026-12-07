@@ -2,13 +2,38 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Events\MasterStopping;
 use FacuM\EfficientQueues\Ipc\IpcChannel;
+use FacuM\EfficientQueues\Process\CowMaster;
 use FacuM\EfficientQueues\Process\ObserverRunner;
 use FacuM\EfficientQueues\Telemetry\TelemetryStoreFactory;
 use FacuM\EfficientQueues\Tests\TestCase;
 
 class ObserverRestartTest extends TestCase
 {
+    public function testReplacementObserverDoesNotRestartForAPreviouslySeenMarker()
+    {
+        $master = $this->app->make(CowMaster::class);
+        $receive = new \ReflectionMethod(CowMaster::class, 'handleObserverEvents');
+        $receive->setAccessible(true);
+        $stops = array();
+        $this->app['events']->listen(MasterStopping::class, function ($event) use (&$stops) {
+            $stops[] = $event->reason;
+        });
+
+        $receive->invoke($master, array(
+            array('type' => 'restart_baseline', 'payload' => array('value' => 11)),
+            array('type' => 'restart_baseline', 'payload' => array('value' => null)),
+            array('type' => 'restart_requested', 'payload' => array('current' => 11)),
+        ));
+        $this->assertSame(array(), $stops);
+
+        $receive->invoke($master, array(
+            array('type' => 'restart_requested', 'payload' => array('current' => 22)),
+        ));
+        $this->assertSame(array('queue_restart'), $stops);
+    }
+
     public function testRestartSignalSurvivesFailedBaselineAndNotificationWrites()
     {
         $pair = IpcChannel::pair();
@@ -21,10 +46,10 @@ class ObserverRestartTest extends TestCase
                 if ($type === 'observer_ready') {
                     return true;
                 }
-                $secondAttempt = in_array($type, array_column($this->writes, 0), true);
                 $this->writes[] = array($type, $payload);
+                $attempts = count(array_keys(array_column($this->writes, 0), $type, true));
 
-                return $secondAttempt;
+                return $attempts >= ($type === 'restart_baseline' ? 3 : 2);
             }
         };
         $cache = new class($peer) {
@@ -39,13 +64,16 @@ class ObserverRestartTest extends TestCase
             public function get($key)
             {
                 $this->checks++;
+                if ($this->checks === 1) {
+                    throw new \RuntimeException('Cache temporarily unavailable.');
+                }
                 if ($this->checks === 5) {
                     $this->peer->send('observer_shutdown');
                 }
 
-                $reads = array(new \stdClass(), 11, '11', '22', 11);
+                $reads = array(11, '11', '22', new \stdClass());
 
-                return $reads[$this->checks - 1];
+                return $reads[$this->checks - 2];
             }
         };
         $this->app['config']->set('efficient-queues.telemetry.enabled', false);
@@ -55,6 +83,7 @@ class ObserverRestartTest extends TestCase
             $observer = new ObserverRunner($this->app, $this->app->make(TelemetryStoreFactory::class));
             $this->assertSame(0, $observer->run('test-master', $channel));
             $this->assertSame(array(
+                array('restart_baseline', array('value' => 11)),
                 array('restart_baseline', array('value' => 11)),
                 array('restart_baseline', array('value' => 11)),
                 array('restart_requested', array('current' => 22)),
