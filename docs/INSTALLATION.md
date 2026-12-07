@@ -126,4 +126,4 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 
 Deprecated `--daemon` is accepted and has no additional effect.
 
-With a custom Laravel pop callback, use the supplied pop function or resolve the target queue through Laravel's queue manager inside the callback. A callback that returns without reading the target queue cannot confirm that it is empty. Reads through a connection acquired elsewhere may be invisible to the worker's empty check.
+With a custom Laravel pop callback, use the supplied `$pop` function to confirm that a queue is empty. The callback can inspect the application queue manager and its original driver. If it reads directly through that driver and returns `null`, the worker cannot confirm the empty result. In that case, `--once` reports `once_skipped` and the master keeps looking for a confirmed empty result until another stop condition applies.
