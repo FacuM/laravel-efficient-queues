@@ -128,11 +128,13 @@ class CompatibilitySmokeTest extends TestCase
             $kernel->call('down');
             $this->assertSame(0, $kernel->call('queue:cow-work', $options));
             $this->assertSame('', file_get_contents($probePath));
-            $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'));
+            $output = $kernel->output();
+            $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
 
             $this->assertSame(0, $kernel->call('queue:cow-work', $options + array('--force' => true)));
             $this->assertNotSame('', file_get_contents($probePath));
-            $this->assertNotFalse(strpos($kernel->output(), '"reason":"queue_empty"'));
+            $output = $kernel->output();
+            $this->assertNotFalse(strpos($output, '"reason":"queue_empty"'), $output);
         } finally {
             $kernel->call('up');
             @unlink($probePath);

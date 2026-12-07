@@ -50,6 +50,7 @@ class WorkerChildRunner
             'probe_started_at' => null,
             'queue_paused' => false,
             'stopped_for_empty' => null,
+            'empty_reported' => false,
             'pending_payload' => null,
             'exception_class' => null,
             'exception_message' => null,
@@ -120,13 +121,8 @@ class WorkerChildRunner
                 $state
             );
 
-            if (!$connectionLost && !$state['started'] && !$state['queue_paused'] &&
-                $state['probe_started_at'] !== null && $state['stopped_for_empty'] !== false) {
-                $channel->send('worker_empty', array(
-                    'master_id' => $masterId,
-                    'slot' => $slot,
-                    'probe_started_at' => $state['probe_started_at'],
-                ));
+            if (!$connectionLost && $commandOptions->bool('stop_when_empty')) {
+                $this->reportEmptyProbe($channel, $masterId, $slot, $state);
             }
 
             $exitStatus = $connectionLost
@@ -214,7 +210,7 @@ class WorkerChildRunner
                     );
                 }
                 $this->finishPendingException($channel, $state);
-                $this->reportConnectionLostIfNeeded(
+                $connectionLost = $this->reportConnectionLostIfNeeded(
                     $worker,
                     $channel,
                     $masterId,
@@ -222,6 +218,9 @@ class WorkerChildRunner
                     $options,
                     $state
                 );
+                if (!$connectionLost && $options->bool('stop_when_empty')) {
+                    $this->reportEmptyProbe($channel, $masterId, $slot, $state);
+                }
             });
         }
 
@@ -327,6 +326,20 @@ class WorkerChildRunner
                 $state['finished'] = true;
             });
         }
+    }
+
+    private function reportEmptyProbe(IpcChannel $channel, $masterId, $slot, array &$state)
+    {
+        if ($state['empty_reported'] || $state['started'] || $state['queue_paused'] ||
+            $state['probe_started_at'] === null || $state['stopped_for_empty'] === false) {
+            return;
+        }
+
+        $state['empty_reported'] = $channel->send('worker_empty', array(
+            'master_id' => $masterId,
+            'slot' => $slot,
+            'probe_started_at' => $state['probe_started_at'],
+        ));
     }
 
     private function finishPendingException(IpcChannel $channel, array &$state)
