@@ -362,7 +362,18 @@ class ProcessLifecycleTest extends TestCase
         $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
         $observerPids = $this->outputPath . '.restart-observer';
         $baselineRead = $this->outputPath . '.restart-baseline-read';
-        if ($invalidFirstRead) {
+        $earlyWorker = $this->outputPath . '.early-worker';
+        if (!$invalidFirstRead) {
+            $this->app['events']->listen(ObserverBooting::class, function () use ($baselineRead) {
+                usleep(650000);
+                touch($baselineRead);
+            });
+            $this->app['events']->listen(ChildBooting::class, function () use ($baselineRead, $earlyWorker) {
+                if (!is_file($baselineRead)) {
+                    touch($earlyWorker);
+                }
+            });
+        } else {
             $this->app['events']->listen(ObserverBooting::class, function () use ($observerPids, $baselineRead) {
                 file_put_contents($observerPids, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
                 $this->app->instance('cache', new class($this->app['cache'], $baselineRead) {
@@ -398,15 +409,8 @@ class ProcessLifecycleTest extends TestCase
         $status = 0;
         try {
             $this->assertTrue($this->waitForOutputPrefix('started|', 5));
-            if ($invalidFirstRead) {
-                $deadline = microtime(true) + 5;
-                while (!is_file($baselineRead) && microtime(true) < $deadline) {
-                    usleep(20000);
-                }
-                $this->assertFileExists($baselineRead);
-            } else {
-                usleep(1200000);
-            }
+            $this->assertFileExists($baselineRead);
+            $this->assertFileDoesNotExist($earlyWorker, 'A worker started before the observer could establish its baseline.');
             $this->assertSame(0, Artisan::call('queue:restart'));
             usleep(1200000);
             touch($this->releasePath);
@@ -424,6 +428,81 @@ class ProcessLifecycleTest extends TestCase
             }
             @unlink($observerPids);
             @unlink($baselineRead);
+            @unlink($earlyWorker);
+        }
+    }
+
+    public function testWorkersServeDuringControlCacheOutageAndSigtermStillDrains()
+    {
+        $this->app['events']->listen(ObserverBooting::class, function () {
+            $this->app->instance('cache', new class {
+                public function get($key)
+                {
+                    throw new \RuntimeException('Control cache temporarily unavailable.');
+                }
+            });
+        });
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+        $master = pcntl_fork();
+        $this->assertNotSame(-1, $master);
+        if ($master === 0) {
+            exit($this->runWorker(array('--max-time' => 10)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            $this->assertTrue(posix_kill($master, SIGTERM));
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($master, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('sigterm', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($master)) {
+                posix_kill($master, SIGKILL);
+                pcntl_waitpid($master, $status);
+            }
+        }
+    }
+
+    public function testControlBaselineSurvivesCacheEvictionAndObserverReplacement()
+    {
+        $this->app['config']->set('cache.default', 'file');
+        $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
+        $cache = $this->app->make('cache');
+        $key = 'illuminate:queue:restart';
+        $cache->put($key, 123, 60);
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+        $master = pcntl_fork();
+        $this->assertNotSame(-1, $master);
+        if ($master === 0) {
+            exit($this->runWorker(array('--max-time' => 15)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            $layout = $this->waitForProcessLayout($master, 1, 5);
+            $cache->forget($key);
+            posix_kill($layout['observers'][0], SIGKILL);
+            $replacement = $this->waitForObserverReplacement($master, $layout['observers'][0], 1, 5);
+
+            $cache->put($key, 123, 60);
+            usleep(1200000);
+            $this->assertTrue($this->processExists($master));
+            $this->assertCount(1, $replacement['observers']);
+            $this->assertSame(0, Artisan::call('queue:restart'));
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($master, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('queue_restart', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($master)) {
+                posix_kill($master, SIGKILL);
+                pcntl_waitpid($master, $status);
+            }
         }
     }
 
