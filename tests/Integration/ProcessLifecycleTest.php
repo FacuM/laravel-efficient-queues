@@ -119,6 +119,43 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
     }
 
+    public function testUnconfirmedCustomPopCanStillProcessAJobAndLaterConfirmEmpty()
+    {
+        $worker = $this->app['queue.worker'];
+        if (!method_exists($worker, 'popUsing')) {
+            $this->markTestSkipped('The installed Laravel Worker has no custom pop callbacks.');
+        }
+        $name = 'custom-pop-retry';
+        $worker->setName($name);
+        $marker = $this->releasePath;
+        $worker::popUsing($name, function ($pop, $queue) use ($marker) {
+            if (!is_file($marker)) {
+                touch($marker);
+                return null;
+            }
+
+            $job = app('queue')->connection('database')->pop($queue);
+
+            return $job !== null ? $job : $pop($queue);
+        });
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        try {
+            $status = $this->runWorker(array('--stop-when-empty' => true, '--max-time' => 8));
+            $events = $this->jsonOutputEvents();
+            $terminal = $this->lastEventPayload($events, 'master_stopped');
+            $this->assertSame(0, $status);
+            $this->assertSame('unconfirmed_custom_pop', $this->lastEventPayload($events, 'warning')['code']);
+            $this->assertSame('queue_empty', $terminal['reason']);
+            $this->assertSame(1, $terminal['jobs_finished']);
+            $this->assertCount(1, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        } finally {
+            $worker::popUsing($name, null);
+            $worker->setName(null);
+        }
+    }
+
     public function testEmptyIntervalRechecksTheQueueBeforeStopping()
     {
         $output = $this->outputPath;

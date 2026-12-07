@@ -46,6 +46,7 @@ class CowMaster
     private $jobsFinished = 0;
     private $emptySlots = array();
     private $emptySince;
+    private $warnedUnconfirmedCustomPop = false;
     private $acceptEmptyProbesAfter = 0;
     private $lastMemorySample = 0;
     private $masterId;
@@ -243,6 +244,7 @@ class CowMaster
             'started' => false,
             'finished' => false,
             'empty_probe_at' => null,
+            'empty_unconfirmed' => false,
             'read_failed' => false,
             'once_outcome' => null,
             'connection_lost' => false,
@@ -376,6 +378,8 @@ class CowMaster
                 $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
                     ? (float) $event['payload']['probe_started_at']
                     : null;
+            } elseif ($event['type'] === 'worker_empty_unconfirmed') {
+                $slot['empty_unconfirmed'] = true;
             } elseif ($event['type'] === 'worker_read_failed') {
                 $slot['read_failed'] = true;
             } elseif ($event['type'] === 'worker_once_outcome') {
@@ -551,6 +555,18 @@ class CowMaster
         $restartDelay = max(0, $this->options->integer('rest'));
         if ($needsBackoff) {
             $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['key']));
+        }
+        if ($slot['empty_unconfirmed'] && $exitCode === 0 && !$slot['started'] &&
+            !$this->shutdownRequested && !$this->options->bool('once')) {
+            $restartDelay = max($restartDelay, 1);
+            if (!$this->warnedUnconfirmedCustomPop) {
+                $this->warnedUnconfirmedCustomPop = true;
+                $this->report('warning', array(
+                    'code' => 'unconfirmed_custom_pop',
+                    'message' => 'Custom queue pop returned null without confirming that every requested queue is empty through $pop. ' .
+                        'The empty-queue check remains open; the worker will retry.',
+                ));
+            }
         }
         $this->nextSpawnAt[$slot['key']] = microtime(true) + $restartDelay;
         $this->forward($this->event('worker_exited', array(
