@@ -71,6 +71,7 @@ class WorkerChildRunner
                     $commandOptions->get('queue')
                 );
                 $worker->setManager($state['queue_probe']);
+                $state['queue_probe']->observeCustomPop($worker, $this->application);
             }
             $events = $this->application->make('events');
             $this->listenForJobEvents(
@@ -101,21 +102,22 @@ class WorkerChildRunner
                 $state['restart_marker'] = $this->readRestartMarker();
             }
             if ($commandOptions->bool('once')) {
-                if ((!$workerOptions->force && $this->application->isDownForMaintenance()) || !empty($worker->paused)) {
-                    $channel->send('worker_once_outcome', array('outcome' => 'skipped'));
-                    return 0;
+                $status = 0;
+                $outcome = 'skipped';
+                if (($workerOptions->force || !$this->application->isDownForMaintenance()) && empty($worker->paused)) {
+                    $status = $worker->runNextJob(
+                        $commandOptions->get('connection'),
+                        $commandOptions->get('queue'),
+                        $workerOptions
+                    );
+                    $probe = $state['queue_probe'];
+                    if ($state['started'] || $probe->outcome() === 'job' || $probe->emptySince() !== null) {
+                        $outcome = 'completed';
+                    } elseif ($probe->outcome() === 'error') {
+                        $outcome = 'error';
+                    }
                 }
-                $status = $worker->runNextJob(
-                    $commandOptions->get('connection'),
-                    $commandOptions->get('queue'),
-                    $workerOptions
-                );
-                $probe = $state['queue_probe'];
-                $channel->send('worker_once_outcome', array(
-                    'outcome' => $state['started'] || $probe->outcome() === 'job' || $probe->emptySince() !== null
-                        ? 'completed'
-                        : ($probe->outcome() === 'error' ? 'error' : 'skipped'),
-                ));
+                $channel->send('worker_once_outcome', array('outcome' => $outcome));
             } elseif ($commandOptions->bool('stop_when_empty') && !property_exists($workerOptions, 'stopWhenEmpty')) {
                 $status = $this->runLegacyProbe($worker, $commandOptions, $workerOptions);
             } else {
@@ -187,7 +189,14 @@ class WorkerChildRunner
                 return 0;
             }
 
-            $job = $this->getNextJob($this->getManager()->connection($connection), $queue);
+            if ($this->shouldQuit || $this->paused) {
+                return 0;
+            }
+            $queueConnection = $this->getManager()->connection($connection);
+            if ($this->shouldQuit || $this->paused) {
+                return 0;
+            }
+            $job = $this->getNextJob($queueConnection, $queue);
             $this->registerTimeoutHandler($job, $options);
             try {
                 if ($job !== null) {
