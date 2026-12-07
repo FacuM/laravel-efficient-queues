@@ -88,7 +88,7 @@ Connection classification comes from the installed Laravel worker. Test the exac
 
 ## Deploys
 
-Loaded PHP classes cannot hot-reload. A deploy should atomically place code, run backward-compatible migrations, send `queue:restart` or `SIGTERM`, wait for drain, start the new release, and confirm reported versions.
+After staging the new code, apply backward-compatible migrations. Ask running masters to drain with `queue:restart` or `SIGTERM`. Start the new master after the old one exits and check the package version in its startup event.
 
 `queue:restart` needs a cache visible to the observer. The `array` cache cannot coordinate an external command; use shared Redis/database/Memcached in production.
 
@@ -105,7 +105,22 @@ Set `shutdown_grace_seconds` to `0` when jobs must drain indefinitely. The exter
 
 ## Dynamic pools
 
-Configure `pools.resolver` with a `PoolTopologyResolver` implementation to manage multiple isolated queue pools under one master. The observer resolves topology immediately and then every `pools.refresh_seconds`. Invalid updates are reported and ignored; the last valid topology remains active. Do not configure `--once` or `--stop-when-empty` in this mode.
+Implement `PoolTopologyResolver` to give each queue its own slot count:
+
+```php
+class ApplicationPoolResolver implements \FacuM\EfficientQueues\Contracts\PoolTopologyResolver
+{
+    public function resolve()
+    {
+        return [
+            ['name' => 'critical', 'connection' => 'redis', 'queue' => 'critical', 'workers' => 4],
+            ['name' => 'default', 'connection' => 'redis', 'queue' => 'default', 'workers' => 2],
+        ];
+    }
+}
+```
+
+Set `pools.resolver` to the class and omit `--queue` and `--workers` from the command. The observer reads the topology immediately after it forks and refreshes it every `pools.refresh_seconds`. An invalid update leaves the last valid topology in use. Dynamic mode rejects `--once`, `--stop-when-empty`, and `--stop-when-empty-for`.
 
 ## Health and capacity
 

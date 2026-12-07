@@ -21,12 +21,7 @@ Strict mode makes an unexplained socket a startup failure. Non-strict mode warns
 
 ## Reconnect after fork
 
-Processes sharing one inherited TCP stream can interleave frames, close each other's descriptor, or diverge from server transaction state.
-
-```text
-Wrong: boot → connect → fork → processes share descriptor
-Right: boot → seal → fork → child resolves connector → connect
-```
+Open connections after the fork. Processes sharing an inherited TCP stream can interleave frames, close the connection unexpectedly, or disagree about transaction state.
 
 The worker resolves `queue.worker` after `afterFork`. The observer resolves telemetry storage after its own `afterFork`.
 
@@ -80,6 +75,22 @@ Without `/proc`, the package warns that auditing is unavailable. Responsibility 
 Workers reseed `mt_rand()` after fork. Use `random_bytes()` for identifiers and secrets. Reset custom pseudo-random services with a sanitizer.
 
 Buffered log handlers can duplicate records or inherit transports. Prefer unbuffered local streams and lazily connected remote handlers in children.
+
+## Preload immutable data
+
+Use a preloader for data that many jobs read and can safely share. This example warms an application routing table:
+
+```php
+class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloader
+{
+    public function preload($application)
+    {
+        $application->make(RoutingTable::class)->warm();
+    }
+}
+```
+
+Register the class under `preload.preloaders` in `config/efficient-queues.php`. Keep the routing table's initialization free of external connections.
 
 ## Preloader checklist
 

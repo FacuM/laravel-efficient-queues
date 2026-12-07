@@ -315,7 +315,7 @@ Laravel 5.5.50 / PHP 7.1.33: OK (2 tests, 14 assertions)
 Laravel 8.83.29 / PHP 7.4:   OK (2 tests, 14 assertions)
 ```
 
-The GitHub Actions matrix runs the same compatibility test for every Laravel line from 5.5 through 13. Production source is also parsed explicitly as PHP 7.1 syntax.
+The recorded runs used the same compatibility test for Laravel 5.5 through 13. Source syntax is also checked against PHP 7.1. See [Compatibility](COMPATIBILITY.md) for current results and dependency-resolution blocks.
 
 ## Operational conclusions
 
