@@ -105,6 +105,9 @@ class CompatibilitySmokeTest extends TestCase
                         public function pop($queue = null, $index = 0)
                         {
                             file_put_contents($this->path, "pop\n", FILE_APPEND | LOCK_EX);
+                            if (is_file($this->path . '.restart')) {
+                                app('cache')->put('illuminate:queue:restart', 123, 60);
+                            }
                             return null;
                         }
                     };
@@ -118,7 +121,6 @@ class CompatibilitySmokeTest extends TestCase
         $options = array(
             'connection' => 'empty-probe',
             '--sleep' => 0,
-            '--stop-when-empty-for' => 1,
             '--max-time' => 3,
             '--json' => true,
             '--no-interaction' => true,
@@ -126,18 +128,38 @@ class CompatibilitySmokeTest extends TestCase
 
         try {
             $kernel->call('down');
-            $this->assertSame(0, $kernel->call('queue:cow-work', $options));
-            $this->assertSame('', file_get_contents($probePath));
-            $output = $kernel->output();
-            $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
+            foreach (array('--stop-when-empty' => true, '--stop-when-empty-for' => 1) as $flag => $value) {
+                file_put_contents($probePath, '');
+                $arguments = $options + array($flag => $value);
+                $this->assertSame(0, $kernel->call('queue:cow-work', $arguments));
+                $this->assertSame('', file_get_contents($probePath));
+                $output = $kernel->output();
+                $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
 
-            $this->assertSame(0, $kernel->call('queue:cow-work', $options + array('--force' => true)));
-            $this->assertNotSame('', file_get_contents($probePath));
+                $this->assertSame(0, $kernel->call('queue:cow-work', $arguments + array('--force' => true)));
+                $this->assertNotSame('', file_get_contents($probePath));
+                $output = $kernel->output();
+                $this->assertNotFalse(strpos($output, '"reason":"queue_empty"'), $output);
+            }
+
+            $native = (new WorkerOptionsFactory())->make(new CommandOptions(array()));
+            $forcedEmpty = $options + array('--stop-when-empty' => true, '--force' => true);
+            if (property_exists($native, 'stopWhenEmpty')) {
+                $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty + array('--memory' => 1)));
+                $output = $kernel->output();
+                $this->assertNotFalse(strpos($output, '"exit_code":12'), $output);
+                $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
+            }
+
+            touch($probePath . '.restart');
+            $this->app['queue.worker']->setCache($this->app['cache.store']);
+            $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty));
             $output = $kernel->output();
-            $this->assertNotFalse(strpos($output, '"reason":"queue_empty"'), $output);
+            $this->assertNotFalse(strpos($output, '"reason":"queue_restart"'), $output);
         } finally {
             $kernel->call('up');
             @unlink($probePath);
+            @unlink($probePath . '.restart');
         }
     }
 

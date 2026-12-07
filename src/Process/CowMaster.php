@@ -360,6 +360,8 @@ class CowMaster
                     $this->jobsFinished++;
                 }
                 $this->report($event['type'], $event['payload']);
+            } elseif ($event['type'] === 'restart_requested') {
+                $this->requestShutdown('queue_restart');
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
                     ? (float) $event['payload']['probe_started_at']
