@@ -95,7 +95,7 @@ Stage the new release in its own directory and apply backward-compatible migrati
 
 `v0.2.0` can adopt the first `queue:restart` marker as its baseline when the cache key starts out empty. In the reviewed build, a successful read with no valid timestamp establishes an empty baseline if the observer has none. If cache reads fail during startup, a restart written before the first successful read may be indistinguishable from an older marker. For the tag or when startup cache reads failed, send `SIGTERM` to the verified master PID or use the process manager's stop operation.
 
-When using `queue:restart`, run it with the same cache store and prefix as the old master. The command can signal every worker sharing that marker. The `array` cache cannot coordinate an external command.
+When using `queue:restart`, run it with the same cache store and prefix as the old master. The command can signal every worker sharing that marker. The `array` cache cannot coordinate an external command. If cache cleanup removes the marker, Laravel may recycle an individual worker. A master-wide drain requires a changed valid timestamp.
 
 ### Verify the replacement
 

@@ -81,19 +81,19 @@ Buffered log handlers can duplicate records or inherit transports. Prefer unbuff
 Use a preloader for data that many jobs read and can safely share. Bind the application's routing table as a singleton in a service provider's `register()` method:
 
 ```php
-$this->app->singleton(RoutingTable::class, function () {
-    return new RoutingTable();
+$this->app->singleton(\App\Queue\RoutingTable::class, function () {
+    return new \App\Queue\RoutingTable();
 });
 ```
 
-Warm that binding before the fork. Jobs should resolve or inject the same `RoutingTable` class to reuse the warmed instance inherited by the child.
+Warm that binding before the fork. Jobs should resolve or inject the same `App\Queue\RoutingTable` class to reuse the warmed instance inherited by the child.
 
 ```php
 class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloader
 {
     public function preload($application)
     {
-        $application->make(RoutingTable::class)->warm();
+        $application->make(\App\Queue\RoutingTable::class)->warm();
     }
 }
 ```

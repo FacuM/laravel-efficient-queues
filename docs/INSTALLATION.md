@@ -82,6 +82,8 @@ Keep the previous deployment and Composer lockfile, and back up the telemetry da
 
 An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep the schema when rolling back only the package to 0.2, or when any running observer still writes pool fields.
 
+If you upgrade from 0.1 and maintain published migrations in a dedicated directory, copy `2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php` from the installed package's `database/migrations` directory into the directory your deployment migrates, such as `database/migrations/telemetry`. Keep the filename and preserve any local changes in the published copies. If the new file already exists there, review and reconcile it before running migrations on the telemetry connection.
+
 ### Rehearse a SQLite schema rollback
 
 A schema rollback to the 0.1 shape removes the saved pool assignments, worker connection and queue metadata, and master topology. Reapplying the migration restores the columns with empty values. Keep a backup if you need the old values. Stop every master and observer writing to the database before the schema downgrade. Resume writers only with a build that supports the downgraded schema, or after restoring the schema they expect.
@@ -108,6 +110,8 @@ php artisan migrate:rollback --step=1 --path="$rollback_file"
 ```
 
 Use the actual published file for `rollback_file` if your app manages the migration. Add `--database=telemetry` to both commands when that connection holds the schema and migration records. Check the latest entry in that connection's migration history before running the single-step rollback. If another migration was applied later, plan that rollback order separately. After the rehearsal, confirm the pool columns are gone and the remaining telemetry rows are intact before repeating the procedure in a deployment.
+
+In a non-interactive production deployment, Laravel requires `--force` on `migrate:rollback`. Add it after verifying the backup, the target connection, and that the pool migration is the latest applied migration on that connection.
 
 ## Command mapping
 
