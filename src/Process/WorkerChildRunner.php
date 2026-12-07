@@ -71,7 +71,7 @@ class WorkerChildRunner
                     $commandOptions->get('queue')
                 );
                 $worker->setManager($state['queue_probe']);
-                $state['queue_probe']->observeCustomPop($worker, $this->application);
+                $state['queue_probe']->observeCustomPop($worker);
             }
             $events = $this->application->make('events');
             $this->listenForJobEvents(
