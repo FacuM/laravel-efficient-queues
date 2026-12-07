@@ -94,16 +94,15 @@ class ObserverRunner
             }
 
             if (($now - $lastRestartCheck) >= 1) {
-                try {
-                    $restartValue = $this->application->make('cache')->get('illuminate:queue:restart');
+                $restartRead = $this->readRestartMarker();
+                if ($restartRead !== null) {
+                    $restartValue = $restartRead['value'];
                     if (!$hasRestartBaseline) {
                         $restartBaseline = $restartValue;
                         $hasRestartBaseline = true;
-                    } elseif ($pendingRestart === null && $restartValue !== null && $restartValue != $restartBaseline) {
+                    } elseif ($pendingRestart === null && $restartValue !== null && $restartValue !== $restartBaseline) {
                         $pendingRestart = $restartValue;
                     }
-                } catch (\Throwable $exception) {
-                    // A failed cache read cannot establish or change the baseline.
                 }
                 if ($hasRestartBaseline && !$sentRestartBaseline) {
                     $sentRestartBaseline = $channel->send('restart_baseline', array('value' => $restartBaseline));
@@ -136,6 +135,25 @@ class ObserverRunner
         }
 
         return 0;
+    }
+
+    private function readRestartMarker()
+    {
+        try {
+            $value = $this->application->make('cache')->get('illuminate:queue:restart');
+        } catch (\Throwable $exception) {
+            return null;
+        }
+
+        // Laravel writes a Unix timestamp. A missing cache key is a valid baseline.
+        if ($value === null || (is_int($value) && $value >= 0)) {
+            return array('value' => $value);
+        }
+        if (is_string($value) && (string) (int) $value === $value && (int) $value >= 0) {
+            return array('value' => (int) $value);
+        }
+
+        return null;
     }
 
     private function resolveStore(IpcChannel $channel)

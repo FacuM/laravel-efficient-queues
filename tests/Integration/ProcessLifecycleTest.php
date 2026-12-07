@@ -348,8 +348,49 @@ class ProcessLifecycleTest extends TestCase
 
     public function testFirstQueueRestartOnAnEmptySharedCacheDrainsTheMaster()
     {
+        $this->assertFirstQueueRestartDrainsTheMaster(false);
+    }
+
+    public function testQueueRestartRecoversAfterAnInvalidInitialCacheRead()
+    {
+        $this->assertFirstQueueRestartDrainsTheMaster(true);
+    }
+
+    private function assertFirstQueueRestartDrainsTheMaster($invalidFirstRead)
+    {
         $this->app['config']->set('cache.default', 'file');
         $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
+        $observerPids = $this->outputPath . '.restart-observer';
+        $baselineRead = $this->outputPath . '.restart-baseline-read';
+        if ($invalidFirstRead) {
+            $this->app['events']->listen(ObserverBooting::class, function () use ($observerPids, $baselineRead) {
+                file_put_contents($observerPids, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
+                $this->app->instance('cache', new class($this->app['cache'], $baselineRead) {
+                    private $cache;
+                    private $baselineRead;
+                    private $reads = 0;
+
+                    public function __construct($cache, $baselineRead)
+                    {
+                        $this->cache = $cache;
+                        $this->baselineRead = $baselineRead;
+                    }
+
+                    public function get($key)
+                    {
+                        if (++$this->reads === 1) {
+                            return new \stdClass();
+                        }
+                        $value = $this->cache->get($key);
+                        if ($this->reads === 2 && $value === null) {
+                            touch($this->baselineRead);
+                        }
+
+                        return $value;
+                    }
+                });
+            });
+        }
         Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
 
         $pid = pcntl_fork();
@@ -361,19 +402,32 @@ class ProcessLifecycleTest extends TestCase
         $status = 0;
         try {
             $this->assertTrue($this->waitForOutputPrefix('started|', 5));
-            usleep(1200000);
+            if ($invalidFirstRead) {
+                $deadline = microtime(true) + 5;
+                while (!is_file($baselineRead) && microtime(true) < $deadline) {
+                    usleep(20000);
+                }
+                $this->assertFileExists($baselineRead);
+            } else {
+                usleep(1200000);
+            }
             $this->assertSame(0, Artisan::call('queue:restart'));
             usleep(1200000);
             touch($this->releasePath);
             $this->assertTrue($this->waitForExit($pid, $status, 8));
             $this->assertSame(0, pcntl_wexitstatus($status));
             $this->assertSame('queue_restart', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+            if ($invalidFirstRead) {
+                $this->assertCount(1, file($observerPids, FILE_IGNORE_NEW_LINES));
+            }
         } finally {
             touch($this->releasePath);
             if ($this->processExists($pid)) {
                 posix_kill($pid, SIGKILL);
                 pcntl_waitpid($pid, $status);
             }
+            @unlink($observerPids);
+            @unlink($baselineRead);
         }
     }
 

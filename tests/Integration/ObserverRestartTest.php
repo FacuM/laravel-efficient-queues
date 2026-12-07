@@ -39,11 +39,13 @@ class ObserverRestartTest extends TestCase
             public function get($key)
             {
                 $this->checks++;
-                if ($this->checks === 3) {
+                if ($this->checks === 5) {
                     $this->peer->send('observer_shutdown');
                 }
 
-                return $this->checks === 2 ? 22 : 11;
+                $reads = array(new \stdClass(), 11, '11', '22', 11);
+
+                return $reads[$this->checks - 1];
             }
         };
         $this->app['config']->set('efficient-queues.telemetry.enabled', false);
