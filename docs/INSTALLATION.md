@@ -27,7 +27,7 @@ GitHub VCS is the distribution channel. The latest existing tag is `v0.2.0`.
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:^0.2
+composer require facum/laravel-efficient-queues:0.2.0
 php artisan vendor:publish --tag=efficient-queues-config
 ```
 
@@ -114,7 +114,7 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 | Native option | COW behavior |
 | --- | --- |
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
-| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check. It reports `once_skipped` when maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
+| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
@@ -126,4 +126,6 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 
 Deprecated `--daemon` is accepted and has no additional effect.
 
-With a custom Laravel pop callback, use the supplied `$pop` function to confirm that every requested queue is empty. The callback can inspect the application queue manager and its original driver. If it reads directly through that driver and returns `null`, or returns without reading, the worker cannot confirm the empty result. With `--once`, the master exits with `once_skipped`. With `--stop-when-empty` or `--stop-when-empty-for`, the master warns once (`unconfirmed_custom_pop` in JSON output) and waits at least one second before retrying that slot. A longer `--rest` still applies. The worker can still process jobs returned by the callback. Use `--max-time` to limit how long the master keeps probing before it starts a graceful shutdown.
+In `v0.2.0`, a one-shot run reports `once_completed` when its worker exits, even if a custom callback returned `null` without reading. A run with `--stop-when-empty` can report `queue_empty` in the same situation while jobs are still queued. The tag requires `--stop-when-empty` to enable the empty-queue check even when you set `--stop-when-empty-for`. Check the backend before treating either exit reason as confirmation that the queue was drained.
+
+In the reviewed build, a custom Laravel pop callback must use the supplied `$pop` function to confirm that every requested queue is empty. The callback can inspect the application queue manager and its original driver. If it returns `null` after a direct driver read or without reading, the result stays unconfirmed. With `--once`, the master exits with `once_skipped`. With `--stop-when-empty` or `--stop-when-empty-for`, it warns once (`unconfirmed_custom_pop` in JSON output) and waits at least one second before retrying that slot. A longer `--rest` still applies. The worker can still process jobs returned by the callback. Use `--max-time` to limit how long the master keeps probing before it starts a graceful shutdown.

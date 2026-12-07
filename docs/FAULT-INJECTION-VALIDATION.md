@@ -315,7 +315,7 @@ Laravel 5.5.50 / PHP 7.1.33: OK (2 tests, 14 assertions)
 Laravel 8.83.29 / PHP 7.4:   OK (2 tests, 14 assertions)
 ```
 
-The recorded runs used the same compatibility test for Laravel 5.5 through 13. Source syntax is also checked against PHP 7.1. See [Compatibility](COMPATIBILITY.md) for current results and dependency-resolution blocks.
+The recorded smoke tests ran on Laravel 5.5, 5.8, 6, 7, 8, 12 and 13. Composer advisories blocked dependency resolution for Laravel 9–11 before their smoke tests could start. Source syntax is also checked against PHP 7.1. See [Compatibility](COMPATIBILITY.md) for the test matrix.
 
 ## Operational conclusions
 

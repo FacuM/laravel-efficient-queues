@@ -15,7 +15,7 @@ The existing `v0.2.0` tag is available through GitHub VCS. Treat it as a prerele
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:^0.2
+composer require facum/laravel-efficient-queues:0.2.0
 php artisan vendor:publish --tag=efficient-queues-config
 php artisan migrate
 php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --once --json

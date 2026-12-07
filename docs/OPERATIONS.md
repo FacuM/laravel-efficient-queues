@@ -2,7 +2,7 @@
 
 ## Supervisor
 
-Run one externally supervised master per pool:
+Run one externally supervised master per static pool. Use a single master for the entire topology when a [dynamic resolver](#dynamic-pools) manages the pools.
 
 ```ini
 [program:efficient-queues-critical]
@@ -14,7 +14,7 @@ autorestart=true
 startsecs=2
 startretries=3
 numprocs=1
-stopasgroup=true
+stopasgroup=false
 killasgroup=true
 stopsignal=TERM
 stopwaitsecs=120
@@ -23,7 +23,7 @@ stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 ```
 
-`stopwaitsecs` should exceed the longest allowed job plus shutdown overhead.
+`stopasgroup=false` sends `SIGTERM` to the master so the observer can flush during the drain. `killasgroup=true` lets Supervisor kill the group if the master is still running after `stopwaitsecs`. Allow enough time for the package's shutdown grace and the observer's final flush.
 
 ## systemd
 
@@ -40,7 +40,7 @@ WorkingDirectory=/var/www/html
 ExecStart=/usr/bin/php artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3 --json
 Restart=always
 RestartSec=2
-KillMode=control-group
+KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=120
 StandardOutput=journal
@@ -50,7 +50,7 @@ StandardError=journal
 WantedBy=multi-user.target
 ```
 
-`KillMode=control-group` prevents orphaned children after a failed stop.
+`KillMode=mixed` sends the initial `SIGTERM` to the master. systemd kills remaining processes in the unit's cgroup after the master exits or `TimeoutStopSec` expires. Allow enough time for the master to drain workers and finish the observer's flush.
 
 ## Containers and Kubernetes
 
@@ -91,9 +91,11 @@ Connection classification comes from the installed Laravel worker. Test the exac
 Stage the new release in its own directory and apply backward-compatible migrations. Use one of these sequences for each supervised master:
 
 - **Automatic restart from a release symlink.** Check that every fresh launch resolves the active release through the symlink, including the working directory and the Artisan path. Switch the symlink to the staged release first. Then send `SIGTERM` to the old master PID and let the process manager start its replacement after it exits.
-- **Explicit stop and start.** Use the process manager's stop operation so the master drains and stays stopped. Wait for it to exit, activate the staged release or update the service's pinned paths, and start the service through the process manager.
+- **Explicit stop and start.** Use the process manager's stop operation so the master drains and stays stopped. Wait for it to exit, then activate the staged release. If you edit a systemd unit or drop-in, for example to update a pinned `WorkingDirectory` or `ExecStart`, run `sudo systemctl daemon-reload` before starting the service.
 
-`v0.2.0` can adopt the first `queue:restart` marker as its baseline when the cache key starts out empty and leave the old master running. Use the PID-directed signal or the process manager's stop operation for that tag. The reviewed build handles the first marker. If you use `queue:restart` there, run it with the same cache store and prefix as the old master. The command can signal every worker sharing that restart marker. The `array` cache cannot coordinate an external command.
+`v0.2.0` can adopt the first `queue:restart` marker as its baseline when the cache key starts out empty. The reviewed build detects a change from a successfully read empty key. If a restart marker is written before the observer establishes a reliable baseline, it may be indistinguishable from an older marker. For the tag or when the observer could not read the cache during startup, send `SIGTERM` to the verified master PID or use the process manager's stop operation.
+
+When using `queue:restart`, run it with the same cache store and prefix as the old master. The command can signal every worker sharing that marker. The `array` cache cannot coordinate an external command.
 
 ### Verify the replacement
 
@@ -129,7 +131,7 @@ class ApplicationPoolResolver implements \FacuM\EfficientQueues\Contracts\PoolTo
 }
 ```
 
-Set `pools.resolver` to the class and omit `--queue` and `--workers` from the command. The observer reads the topology immediately after it forks and refreshes it every `pools.refresh_seconds`. An invalid update leaves the last valid topology in use. Dynamic mode rejects `--once`, `--stop-when-empty`, and `--stop-when-empty-for`.
+Set `pools.resolver` to the class and run a single master for the whole topology. Replace the static per-pool service entries with one dynamic entry that omits `--queue` and `--workers`. Each master loads the entire configured resolver, so running two masters with this example starts eight critical and four default slots. Use separate configurations with disjoint resolvers if you need independent masters. The observer reads the topology immediately after it forks and refreshes it every `pools.refresh_seconds`. An invalid update leaves the last valid topology in use. Dynamic mode rejects `--once`, `--stop-when-empty`, and `--stop-when-empty-for`.
 
 ## Health and capacity
 
