@@ -3,6 +3,7 @@
 namespace FacuM\EfficientQueues\Process;
 
 use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
+use FacuM\EfficientQueues\Compatibility\WorkerQueueProbe;
 use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\Events\ChildBooting;
 use FacuM\EfficientQueues\Events\ChildFinished;
@@ -47,6 +48,10 @@ class WorkerChildRunner
             'finished' => false,
             'run_id' => Identifiers::random(),
             'started_at' => null,
+            'queue_probe' => null,
+            'stopped_for_empty' => null,
+            'empty_reported' => false,
+            'restart_marker' => null,
             'pending_payload' => null,
             'exception_class' => null,
             'exception_message' => null,
@@ -59,6 +64,14 @@ class WorkerChildRunner
 
         try {
             $worker = $this->application->make('queue.worker');
+            if ($commandOptions->bool('once') || $commandOptions->bool('stop_when_empty')) {
+                $state['queue_probe'] = new WorkerQueueProbe(
+                    $this->application,
+                    $worker->getManager(),
+                    $commandOptions->get('queue')
+                );
+                $worker->setManager($state['queue_probe']);
+            }
             $events = $this->application->make('events');
             $this->listenForJobEvents(
                 $events,
@@ -83,13 +96,28 @@ class WorkerChildRunner
             }
 
             $workerOptions = $this->optionsFactory->make($commandOptions);
-            if ($commandOptions->bool('once') ||
-                ($commandOptions->bool('stop_when_empty') && !property_exists($workerOptions, 'stopWhenEmpty'))) {
+            if ($commandOptions->bool('stop_when_empty') &&
+                !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
+                $state['restart_marker'] = $this->readRestartMarker();
+            }
+            if ($commandOptions->bool('once')) {
+                if ((!$workerOptions->force && $this->application->isDownForMaintenance()) || !empty($worker->paused)) {
+                    $channel->send('worker_once_outcome', array('outcome' => 'skipped'));
+                    return 0;
+                }
                 $status = $worker->runNextJob(
                     $commandOptions->get('connection'),
                     $commandOptions->get('queue'),
                     $workerOptions
                 );
+                $probe = $state['queue_probe'];
+                $channel->send('worker_once_outcome', array(
+                    'outcome' => $state['started'] || $probe->outcome() === 'job' || $probe->emptySince() !== null
+                        ? 'completed'
+                        : ($probe->outcome() === 'error' ? 'error' : 'skipped'),
+                ));
+            } elseif ($commandOptions->bool('stop_when_empty') && !property_exists($workerOptions, 'stopWhenEmpty')) {
+                $status = $this->runLegacyProbe($worker, $commandOptions, $workerOptions);
             } else {
                 $status = $worker->daemon(
                     $commandOptions->get('connection'),
@@ -109,11 +137,8 @@ class WorkerChildRunner
                 $state
             );
 
-            if (!$state['started']) {
-                $channel->send('worker_empty', array(
-                    'master_id' => $masterId,
-                    'slot' => $slot,
-                ));
+            if (!$connectionLost && $commandOptions->bool('stop_when_empty')) {
+                $this->reportEmptyProbe($channel, $masterId, $slot, $state);
             }
 
             $exitStatus = $connectionLost
@@ -151,6 +176,33 @@ class WorkerChildRunner
         }
     }
 
+    private function runLegacyProbe($worker, CommandOptions $options, $workerOptions)
+    {
+        // Laravel 5.5 has no stop-when-empty option. Run one iteration using its native worker hooks.
+        $iteration = function ($connection, $queue, $options) {
+            $this->listenForSignals();
+            if (!$this->daemonShouldRun($options, $connection, $queue)) {
+                $this->sleep(max(1, $options->sleep));
+
+                return 0;
+            }
+
+            $job = $this->getNextJob($this->getManager()->connection($connection), $queue);
+            $this->registerTimeoutHandler($job, $options);
+            try {
+                if ($job !== null) {
+                    $this->runJob($job, $connection, $options);
+                }
+            } finally {
+                pcntl_alarm(0);
+            }
+
+            return $this->memoryExceeded($options->memory) ? 12 : 0;
+        };
+
+        return $iteration->call($worker, $options->get('connection'), $options->get('queue'), $workerOptions);
+    }
+
     private function listenForJobEvents($events, $worker, IpcChannel $channel, $masterId, $slot, CommandOptions $options, array &$state, $parentPid)
     {
         $loopingEvent = 'Illuminate\\Queue\\Events\\Looping';
@@ -165,7 +217,7 @@ class WorkerChildRunner
 
         $workerStoppingEvent = 'Illuminate\\Queue\\Events\\WorkerStopping';
         if (class_exists($workerStoppingEvent)) {
-            $events->listen($workerStoppingEvent, function () use (
+            $events->listen($workerStoppingEvent, function ($event) use (
                 $worker,
                 $channel,
                 $masterId,
@@ -173,7 +225,17 @@ class WorkerChildRunner
                 $options,
                 &$state
             ) {
-                $this->reportConnectionLostIfNeeded(
+                if (isset($event->reason->name)) {
+                    $reason = $event->reason->name;
+                    $state['stopped_for_empty'] = in_array($reason, array('QueueEmpty', 'QueueEmptyFor'), true);
+                    if ($reason === 'ReceivedRestartSignal') {
+                        $channel->send('restart_requested');
+                    }
+                } elseif (isset($event->status) && (int) $event->status !== 0) {
+                    $state['stopped_for_empty'] = false;
+                }
+                $this->finishPendingException($channel, $state);
+                $connectionLost = $this->reportConnectionLostIfNeeded(
                     $worker,
                     $channel,
                     $masterId,
@@ -181,25 +243,42 @@ class WorkerChildRunner
                     $options,
                     $state
                 );
+                if (!$connectionLost && $options->bool('stop_when_empty')) {
+                    $this->reportEmptyProbe($channel, $masterId, $slot, $state);
+                }
             });
         }
 
-        $events->listen(JobProcessing::class, function ($event) use ($channel, $masterId, $slot, $options, &$state) {
-            if ($state['job'] !== null || $event->connectionName !== $options->get('connection')) {
-                return;
+        $captureJob = function ($event) use ($channel, $masterId, $slot, $options, &$state) {
+            if ($event->connectionName !== $options->get('connection') || !isset($event->job)) {
+                return false;
             }
-            $state['job'] = $event->job;
-            $state['started'] = true;
-            $state['started_at'] = microtime(true);
-            $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
-            $payload['master_id'] = $masterId;
-            $payload['slot'] = $slot;
-            $payload['run_id'] = $state['run_id'];
-            $this->sendJobEvent($channel, 'job_started', $payload);
+            if ($state['job'] === null) {
+                $state['job'] = $event->job;
+                $state['started'] = true;
+                $state['started_at'] = microtime(true);
+                $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
+                $payload['master_id'] = $masterId;
+                $payload['slot'] = $slot;
+                $payload['run_id'] = $state['run_id'];
+                $this->sendJobEvent($channel, 'job_started', $payload);
+            }
+
+            return $state['job'] === $event->job;
+        };
+
+        $poppedEvent = 'Illuminate\\Queue\\Events\\JobPopped';
+        if (class_exists($poppedEvent)) {
+            $events->listen($poppedEvent, function ($event) use ($captureJob) {
+                $captureJob($event);
+            });
+        }
+        $events->listen(JobProcessing::class, function ($event) use ($captureJob) {
+            $captureJob($event);
         });
 
-        $events->listen(JobProcessed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
-            if ($state['job'] !== $event->job) {
+        $events->listen(JobProcessed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state, $captureJob) {
+            if (!$captureJob($event)) {
                 return;
             }
             if ($state['pending_status'] === 'failed') {
@@ -217,8 +296,8 @@ class WorkerChildRunner
             $worker->shouldQuit = true;
         });
 
-        $events->listen(JobExceptionOccurred::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
-            if ($state['job'] !== $event->job) {
+        $events->listen(JobExceptionOccurred::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state, $captureJob) {
+            if (!$captureJob($event)) {
                 return;
             }
             if (!$state['finished']) {
@@ -236,8 +315,8 @@ class WorkerChildRunner
             $worker->shouldQuit = true;
         });
 
-        $events->listen(JobFailed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state) {
-            if ($state['job'] !== $event->job) {
+        $events->listen(JobFailed::class, function ($event) use ($worker, $channel, $masterId, $slot, $options, &$state, $captureJob) {
+            if (!$captureJob($event)) {
                 return;
             }
             $payload = JobMetadata::fromJob($event->job, $options->get('connection'));
@@ -271,6 +350,45 @@ class WorkerChildRunner
                 $this->sendJobEvent($channel, 'job_finished', $payload);
                 $state['finished'] = true;
             });
+        }
+    }
+
+    private function reportEmptyProbe(IpcChannel $channel, $masterId, $slot, array &$state)
+    {
+        if ($state['queue_probe']->outcome() === 'error' && !$state['empty_reported']) {
+            $state['empty_reported'] = $channel->send('worker_read_failed');
+            return;
+        }
+        $startedAt = $state['queue_probe']->emptySince();
+        if ($state['empty_reported'] || $state['started'] ||
+            $startedAt === null || $state['stopped_for_empty'] === false) {
+            return;
+        }
+
+        if ($state['restart_marker'] !== null) {
+            $current = $this->readRestartMarker();
+            if ($current !== null && $current['value'] != $state['restart_marker']['value']) {
+                $state['stopped_for_empty'] = false;
+                if ($current['value'] !== null) {
+                    $channel->send('restart_requested');
+                }
+                return;
+            }
+        }
+
+        $state['empty_reported'] = $channel->send('worker_empty', array(
+            'master_id' => $masterId,
+            'slot' => $slot,
+            'probe_started_at' => $startedAt,
+        ));
+    }
+
+    private function readRestartMarker()
+    {
+        try {
+            return array('value' => $this->application->make('cache')->get('illuminate:queue:restart'));
+        } catch (\Throwable $exception) {
+            return null;
         }
     }
 

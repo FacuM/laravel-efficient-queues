@@ -18,9 +18,6 @@ class AddPoolFieldsToEfficientQueueTelemetryTables extends Migration
 
         if (Schema::hasTable($prefix . 'workers')) {
             Schema::table($prefix . 'workers', function (Blueprint $table) use ($prefix) {
-                if (!Schema::hasColumn($prefix . 'workers', 'pool_name')) {
-                    $table->string('pool_name', 191)->nullable()->index();
-                }
                 if (!Schema::hasColumn($prefix . 'workers', 'connection_name')) {
                     $table->string('connection_name', 191)->nullable();
                 }
@@ -30,16 +27,20 @@ class AddPoolFieldsToEfficientQueueTelemetryTables extends Migration
             });
         }
 
-        if (Schema::hasTable($prefix . 'queue_depths') && !Schema::hasColumn($prefix . 'queue_depths', 'pool_name')) {
-            Schema::table($prefix . 'queue_depths', function (Blueprint $table) {
-                $table->string('pool_name', 191)->nullable()->index();
-            });
-        }
-
-        if (Schema::hasTable($prefix . 'job_runs') && !Schema::hasColumn($prefix . 'job_runs', 'pool_name')) {
-            Schema::table($prefix . 'job_runs', function (Blueprint $table) {
-                $table->string('pool_name', 191)->nullable()->index();
-            });
+        foreach (array('workers', 'queue_depths', 'job_runs') as $suffix) {
+            $table = $prefix . $suffix;
+            if (!Schema::hasTable($table)) {
+                continue;
+            }
+            $addColumn = !Schema::hasColumn($table, 'pool_name');
+            if ($addColumn || $this->hasPoolIndex($table) === false) {
+                Schema::table($table, function (Blueprint $blueprint) use ($addColumn) {
+                    if ($addColumn) {
+                        $blueprint->string('pool_name', 191)->nullable();
+                    }
+                    $blueprint->index('pool_name');
+                });
+            }
         }
     }
 
@@ -47,29 +48,50 @@ class AddPoolFieldsToEfficientQueueTelemetryTables extends Migration
     {
         $prefix = config('efficient-queues.telemetry.table_prefix', 'efficient_queue_');
 
-        if (Schema::hasTable($prefix . 'job_runs')) {
-            Schema::table($prefix . 'job_runs', function (Blueprint $table) {
-                $table->dropIndex(array('pool_name'));
-                $table->dropColumn('pool_name');
+        foreach (array(
+            'job_runs' => array('pool_name'),
+            'queue_depths' => array('pool_name'),
+            'workers' => array('pool_name', 'connection_name', 'queues'),
+            'masters' => array('pools'),
+        ) as $suffix => $columns) {
+            $table = $prefix . $suffix;
+            if (!Schema::hasTable($table)) {
+                continue;
+            }
+            $columns = array_filter($columns, function ($column) use ($table) {
+                return Schema::hasColumn($table, $column);
             });
+            if (!$columns) {
+                continue;
+            }
+            $dropIndex = in_array('pool_name', $columns, true) && $this->hasPoolIndex($table) === true;
+            Schema::table($table, function (Blueprint $blueprint) use ($columns, $dropIndex) {
+                if ($dropIndex) {
+                    $blueprint->dropIndex(array('pool_name'));
+                }
+                $blueprint->dropColumn(array_values($columns));
+            });
+        }
+    }
+
+    private function hasPoolIndex($table)
+    {
+        $schema = Schema::getFacadeRoot();
+        $connection = $schema->getConnection();
+        $tablePrefix = $connection->getTablePrefix();
+        $indexTable = $connection->getConfig('prefix_indexes') ? $tablePrefix . $table : $table;
+        $index = str_replace(array('-', '.'), '_', strtolower($indexTable . '_pool_name_index'));
+        if (method_exists($schema, 'hasIndex')) {
+            return $schema->hasIndex($table, $index);
+        }
+        if ($connection->getDriverName() === 'sqlite') {
+            return $connection->selectOne(
+                'select name from pragma_index_list(?) where name = ?',
+                array($tablePrefix . $table, $index)
+            ) !== null;
         }
 
-        if (Schema::hasTable($prefix . 'queue_depths')) {
-            Schema::table($prefix . 'queue_depths', function (Blueprint $table) {
-                $table->dropIndex(array('pool_name'));
-                $table->dropColumn('pool_name');
-            });
-        }
-        if (Schema::hasTable($prefix . 'workers')) {
-            Schema::table($prefix . 'workers', function (Blueprint $table) {
-                $table->dropIndex(array('pool_name'));
-                $table->dropColumn(array('pool_name', 'connection_name', 'queues'));
-            });
-        }
-        if (Schema::hasTable($prefix . 'masters')) {
-            Schema::table($prefix . 'masters', function (Blueprint $table) {
-                $table->dropColumn('pools');
-            });
-        }
+        // On older MySQL and PostgreSQL builders the column drop removes its single-column index.
+        return null;
     }
 }
