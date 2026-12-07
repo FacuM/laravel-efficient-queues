@@ -3,7 +3,6 @@
 namespace FacuM\EfficientQueues\Compatibility;
 
 use Illuminate\Queue\QueueManager;
-use Illuminate\Support\Facades\Queue;
 
 /**
  * Observe the worker's actual queue reads, including exceptions Laravel handles internally.
@@ -15,9 +14,7 @@ class WorkerQueueProbe extends QueueManager
     private $emptyQueues = array();
     private $startedAt;
     private $outcome;
-    private $connection;
     private $defaultQueue;
-    private $insidePopCallback = false;
 
     public function __construct($application, QueueManager $manager, $queue)
     {
@@ -29,20 +26,15 @@ class WorkerQueueProbe extends QueueManager
     public function connection($name = null)
     {
         $connection = $this->manager->connection($name);
-        if ($this->insidePopCallback) {
-            return $connection === $this->connection ? $this->observePops($connection) : $connection;
-        }
-
         $this->emptyQueues = array();
         $this->outcome = null;
         $this->startedAt = microtime(true);
-        $this->connection = $connection;
         $this->defaultQueue = $this->app['config']->get('queue.connections.' . ($name ?: $this->getDefaultDriver()) . '.queue');
 
         return $this->observePops($connection);
     }
 
-    public function observeCustomPop($worker, $application)
+    public function observeCustomPop($worker)
     {
         if (!method_exists($worker, 'popUsing')) {
             return;
@@ -59,21 +51,13 @@ class WorkerQueueProbe extends QueueManager
             return;
         }
 
-        $worker::popUsing($name, function (...$arguments) use ($callback, $application) {
-            $manager = $application->make('queue');
-            $this->insidePopCallback = true;
+        // A callback can reject an otherwise successful read by throwing after it.
+        $worker::popUsing($name, function (...$arguments) use ($callback) {
             try {
-                $application->instance('queue', $this);
-                Queue::clearResolvedInstance('queue');
-
                 return $callback(...$arguments);
             } catch (\Throwable $exception) {
                 $this->outcome = 'error';
                 throw $exception;
-            } finally {
-                $this->insidePopCallback = false;
-                $application->instance('queue', $manager);
-                Queue::clearResolvedInstance('queue');
             }
         });
     }

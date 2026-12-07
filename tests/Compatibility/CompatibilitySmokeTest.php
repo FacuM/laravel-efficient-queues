@@ -7,6 +7,8 @@ use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\EfficientQueuesServiceProvider;
 use FacuM\EfficientQueues\Events\ChildFinished;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Contracts\Queue\Queue as QueueContract;
+use Illuminate\Queue\SyncQueue;
 use Illuminate\Support\Facades\Queue;
 use Orchestra\Testbench\TestCase;
 use RuntimeException;
@@ -278,6 +280,46 @@ class CompatibilitySmokeTest extends TestCase
 
     public function testCustomPopMustReadTheQueueBeforeItCanConfirmEmpty()
     {
+        foreach (array(
+            array(function () { return Queue::connection('sync')->pop('default'); }, 'once_skipped', 'max_time'),
+            array(function () { return app('queue')->connection('sync')->pop(); }, 'once_skipped', 'max_time'),
+            array(function ($pop, $queue) { return $pop($queue); }, 'once_completed', 'queue_empty'),
+            array(function () { return null; }, 'once_skipped', 'max_time'),
+            array(function ($pop, $queue) {
+                $pop($queue);
+                throw new RuntimeException('Custom pop aborted after its read.');
+            }, 'fatal', 'max_time'),
+        ) as $case) {
+            list($callback, $once, $stop) = $case;
+            $this->assertCustomPopOutcome($callback, $once, $stop);
+        }
+    }
+
+    public function testCustomPopCanInspectTheConnectedManager()
+    {
+        $this->assertCustomPopOutcome(function ($pop, $queue) {
+            $connected = Queue::connected('sync');
+
+            return $connected ? $pop($queue) : null;
+        }, 'once_completed', 'queue_empty');
+    }
+
+    public function testCustomPopCanPassTheRealDriverToTypedHelpers()
+    {
+        $check = function (QueueContract $connection) {
+            if (!$connection instanceof SyncQueue || $connection !== app('queue')->connection('sync')) {
+                throw new RuntimeException('The callback expected the original sync driver.');
+            }
+        };
+        $this->assertCustomPopOutcome(function ($pop, $queue) use ($check) {
+            $check(Queue::connection('sync'));
+
+            return $pop($queue);
+        }, 'once_completed', 'queue_empty');
+    }
+
+    private function assertCustomPopOutcome(callable $pop, $once, $stop)
+    {
         $worker = $this->app['queue.worker'];
         if (!method_exists($worker, 'popUsing')) {
             $this->markTestSkipped('The installed Laravel Worker has no custom pop callbacks.');
@@ -291,20 +333,16 @@ class CompatibilitySmokeTest extends TestCase
             '--json' => true, '--no-interaction' => true,
         );
         try {
-            foreach (array(
-                'direct' => function () { return Queue::connection('sync')->pop('default'); },
-                'default' => function () { return app('queue')->connection('sync')->pop(); },
-                'supplied' => function ($pop, $queue) { return $pop($queue); },
-                'skipped' => function () { return null; },
-            ) as $mode => $pop) {
-                $worker::popUsing($name, $pop);
-                $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--once' => true)));
-                $once = $mode === 'skipped' ? 'once_skipped' : 'once_completed';
-                $this->assertNotFalse(strpos($kernel->output(), '"reason":"' . $once . '"'), $kernel->output());
-                $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true)));
-                $stop = $mode === 'skipped' ? 'max_time' : 'queue_empty';
-                $this->assertNotFalse(strpos($kernel->output(), '"reason":"' . $stop . '"'), $kernel->output());
-            }
+            $worker::popUsing($name, $pop);
+            $exit = $kernel->call('queue:cow-work', $args + array('--once' => true));
+            $output = $kernel->output();
+            $this->assertSame($once === 'fatal' ? 1 : 0, $exit, $output);
+            $this->assertNotFalse(strpos($output, '"reason":"' . $once . '"'), $output);
+
+            $exit = $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true));
+            $output = $kernel->output();
+            $this->assertSame(0, $exit, $output);
+            $this->assertNotFalse(strpos($output, '"reason":"' . $stop . '"'), $output);
         } finally {
             $worker::popUsing($name, null);
             $worker->setName(null);
