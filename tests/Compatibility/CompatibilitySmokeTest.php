@@ -220,6 +220,8 @@ class CompatibilitySmokeTest extends TestCase
         try {
             $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--force' => true)));
             $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'), $kernel->output());
+            // The seal purges the connection. Older Illuminate builders do not reconnect through an old instance.
+            $database = $this->app['db']->connection('compat');
             $this->assertNull($database->table('jobs')->value('reserved_at'));
             $this->assertSame(0, (int) $database->table('jobs')->value('attempts'));
             $this->assertSame('', file_get_contents($jobPath));
