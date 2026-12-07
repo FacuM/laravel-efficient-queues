@@ -368,8 +368,6 @@ class ProcessLifecycleTest extends TestCase
                 $this->app->instance('cache', new class($this->app['cache'], $baselineRead) {
                     private $cache;
                     private $baselineRead;
-                    private $reads = 0;
-
                     public function __construct($cache, $baselineRead)
                     {
                         $this->cache = $cache;
@@ -378,12 +376,10 @@ class ProcessLifecycleTest extends TestCase
 
                     public function get($key)
                     {
-                        if (++$this->reads === 1) {
-                            return new \stdClass();
-                        }
                         $value = $this->cache->get($key);
-                        if ($this->reads === 2 && $value === null) {
+                        if ($value === null) {
                             touch($this->baselineRead);
+                            return new \stdClass();
                         }
 
                         return $value;
