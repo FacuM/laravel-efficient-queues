@@ -2,10 +2,13 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\Contracts\ForkSanitizer;
 use FacuM\EfficientQueues\Events\ChildBooting;
 use FacuM\EfficientQueues\Events\ChildFinished;
 use FacuM\EfficientQueues\Events\ObserverBooting;
+use FacuM\EfficientQueues\Ipc\IpcChannel;
+use FacuM\EfficientQueues\Process\CowMaster;
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
 use FacuM\EfficientQueues\Tests\Fixtures\BlockingJob;
 use FacuM\EfficientQueues\Tests\Fixtures\DisconnectingQueueConnector;
@@ -174,41 +177,124 @@ class ProcessLifecycleTest extends TestCase
         }
     }
 
-    public function testEverySlotChecksAgainAfterTheEmptyDeadline()
+    public function testEverySlotNeedsAnObservationAtOrAfterTheEmptyDeadline()
     {
-        $idleEvent = 'Illuminate\\Queue\\Events\\WorkerIdle';
-        if (!class_exists($idleEvent)) {
-            $this->markTestSkipped('This test coordinates an idle probe through Laravel WorkerIdle events.');
+        $master = $this->app->make(CowMaster::class);
+        $options = new \ReflectionProperty(CowMaster::class, 'options');
+        $emptySince = new \ReflectionProperty(CowMaster::class, 'emptySince');
+        $emptySlots = new \ReflectionProperty(CowMaster::class, 'emptySlots');
+        $reason = new \ReflectionProperty(CowMaster::class, 'shutdownReason');
+        foreach (array($options, $emptySince, $emptySlots, $reason) as $property) {
+            $property->setAccessible(true);
         }
-        $path = $this->outputPath;
-        $completed = $this->releasePath;
-        $events = $this->app['events'];
-        $events->listen(ChildBooting::class, function ($event) use ($events, $idleEvent, $path, $completed) {
-            $slot = $event->slot;
-            $events->listen($idleEvent, function () use ($path, $slot, $completed) {
-                file_put_contents($path, $slot . '|' . microtime(true) . PHP_EOL, FILE_APPEND | LOCK_EX);
-                if ($slot === 2) {
-                    $probes = preg_grep('/^2\|/', file($path, FILE_IGNORE_NEW_LINES));
-                    if (count($probes) === 2) {
-                        usleep(1500000);
-                        Bus::dispatch(new RecordingJob($completed));
-                    }
+        $evaluate = new \ReflectionMethod(CowMaster::class, 'evaluateEmptyProbes');
+        $evaluate->setAccessible(true);
+        $options->setValue($master, new CommandOptions(array(
+            'workers' => 2, 'stop_when_empty' => true, 'stop_when_empty_for' => 10,
+        )));
+
+        $emptySince->setValue($master, 100.0);
+        $emptySlots->setValue($master, array('default:1' => 109.9, 'default:2' => 109.9));
+        $evaluate->invoke($master, 109.9);
+        $this->assertNull($reason->getValue($master));
+        $this->assertSame(array(), $emptySlots->getValue($master));
+
+        $emptySlots->setValue($master, array('default:1' => 109.9, 'default:2' => 110.0));
+        $evaluate->invoke($master, 110.0);
+        $this->assertNull($reason->getValue($master));
+        $this->assertSame(array('default:2' => 110.0), $emptySlots->getValue($master));
+        $emptySlots->setValue($master, array('default:1' => 110.1, 'default:2' => 110.0));
+        $evaluate->invoke($master, 110.1);
+        $this->assertSame('queue_empty', $reason->getValue($master));
+    }
+
+    public function testPoolIsRetainedWhenAnEventNeedsTheObserverFallback()
+    {
+        $master = $this->app->make(CowMaster::class);
+        $observer = new \ReflectionProperty(CowMaster::class, 'observer');
+        $observer->setAccessible(true);
+        $forward = new \ReflectionMethod(CowMaster::class, 'forward');
+        $forward->setAccessible(true);
+        $sockets = IpcChannel::pair();
+        $sender = new IpcChannel($sockets[0], 1024);
+        $receiver = new IpcChannel($sockets[1], 1024);
+        try {
+            $observer->setValue($master, array('channel' => $sender));
+            $forward->invoke($master, array('type' => 'job_failed', 'payload' => array(
+                'run_id' => 'run', 'pool' => 'critical', 'status' => 'failed',
+                'exception_message' => str_repeat('message ', 200),
+            )));
+            $events = $receiver->receive();
+            $this->assertSame('critical', $events[0]['payload']['pool']);
+            $this->assertArrayNotHasKey('exception_message', $events[0]['payload']);
+        } finally {
+            $sender->close();
+            $receiver->close();
+        }
+    }
+
+    public function testAProbeReapedWhilePausedCannotSuppressTheSlotOnResume()
+    {
+        $masterPid = getmypid();
+        $marker = $this->releasePath;
+        $this->app['events']->listen(ChildFinished::class, function () use ($masterPid, $marker) {
+            if (!is_file($marker)) {
+                posix_kill($masterPid, SIGUSR2);
+                $deadline = microtime(true) + 3;
+                while (!is_file($marker) && microtime(true) < $deadline) {
+                    usleep(10000);
                 }
-            });
+            }
+        });
+        $paused = false;
+        $resumed = false;
+        $status = $this->app->make(CowMaster::class)->run($this->masterOptions(array(
+            'stop_when_empty' => true,
+        )), function ($type) use (&$paused, &$resumed, $marker, $masterPid) {
+            if ($type === 'master_paused') {
+                $paused = true;
+                touch($marker);
+            } elseif ($type === 'worker_exited' && $paused && !$resumed) {
+                Bus::dispatch(new RecordingJob($this->outputPath));
+                $resumed = true;
+                posix_kill($masterPid, SIGCONT);
+            }
         });
 
-        $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--workers' => 2, '--max-time' => 8));
-
-        $this->assertSame(0, $status, Artisan::output());
-        $this->assertFileExists($completed);
-        $this->assertCount(1, file($completed, FILE_IGNORE_NEW_LINES));
+        $this->assertSame(0, $status);
+        $this->assertTrue($resumed);
+        $this->assertCount(1, $this->outputLines());
         $this->assertSame(0, $this->app['db']->table('jobs')->count());
         $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
-        $probes = $this->parsedOutputLines();
-        $firstRound = max((float) $probes[1][0][1], (float) $probes[2][0][1]);
-        foreach ($probes as $slotProbes) {
-            $this->assertGreaterThanOrEqual($firstRound + 1, (float) end($slotProbes)[1]);
+    }
+
+    public function testAnExceptionalMasterExitFlushesAnInFlightAttempt()
+    {
+        Bus::dispatch(new LifecycleJob('slow', $this->outputPath, 1));
+        $failure = new \RuntimeException('test master reporter failure');
+
+        try {
+            $this->app->make(CowMaster::class)->run($this->masterOptions(array()), function ($type) use ($failure) {
+                if ($type === 'job_started') {
+                    throw $failure;
+                }
+            });
+            $this->fail('Expected the original reporter failure.');
+        } catch (\RuntimeException $seen) {
+            $this->assertSame($failure, $seen);
         }
+
+        $this->assertSame('processed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertSame('fatal', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+    }
+
+    private function masterOptions(array $options)
+    {
+        return new CommandOptions($options + array(
+            'connection' => 'database', 'queue' => 'default', 'workers' => 1,
+            'sleep' => 0, 'memory' => 128, 'timeout' => 10, 'tries' => 1, 'max_time' => 5,
+        ));
     }
 
     public function testFirstQueueRestartOnAnEmptySharedCacheDrainsTheMaster()

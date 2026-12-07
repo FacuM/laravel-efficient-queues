@@ -46,6 +46,7 @@ class CowMaster
     private $jobsFinished = 0;
     private $emptySlots = array();
     private $emptySince;
+    private $acceptEmptyProbesAfter = 0;
     private $lastMemorySample = 0;
     private $masterId;
     private $baselineMemory = array();
@@ -110,6 +111,11 @@ class CowMaster
             }
 
             $this->finishObserver();
+        } catch (\Throwable $failure) {
+            if (getmypid() === $masterPid) {
+                $this->drainAfterFailure();
+            }
+            throw $failure;
         } finally {
             if (getmypid() === $masterPid) {
                 $this->terminateRemainingChildren();
@@ -131,7 +137,7 @@ class CowMaster
             return;
         }
 
-        $this->discardEarlyEmptyProbes();
+        $this->discardEarlyEmptyProbes(microtime(true));
         $workerCount = $this->options->bool('once') ? 1 : $this->options->integer('workers', 1);
         $poolName = $this->options->get('name', 'default');
         for ($slot = 1; $slot <= $workerCount; $slot++) {
@@ -236,6 +242,8 @@ class CowMaster
             'started' => false,
             'finished' => false,
             'empty_probe_at' => null,
+            'read_failed' => false,
+            'once_outcome' => null,
             'connection_lost' => false,
             'spawned_at' => microtime(true),
             'run_id' => null,
@@ -330,6 +338,7 @@ class CowMaster
 
     private function handleWorkerEvents($pid, array $events)
     {
+        $reports = array();
         foreach ($events as $event) {
             if (!isset($this->slots[$pid])) {
                 return;
@@ -353,31 +362,38 @@ class CowMaster
                     $this->emptySlots = array();
                     $this->emptySince = null;
                 }
-                $this->report('job_started', $event['payload']);
+                $reports[] = array('job_started', $event['payload']);
             } elseif ($event['type'] === 'job_finished' || $event['type'] === 'job_failed') {
                 if (!$slot['finished']) {
                     $slot['finished'] = true;
                     $this->jobsFinished++;
                 }
-                $this->report($event['type'], $event['payload']);
+                $reports[] = array($event['type'], $event['payload']);
             } elseif ($event['type'] === 'restart_requested') {
                 $this->requestShutdown('queue_restart');
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
                     ? (float) $event['payload']['probe_started_at']
                     : null;
+            } elseif ($event['type'] === 'worker_read_failed') {
+                $slot['read_failed'] = true;
+            } elseif ($event['type'] === 'worker_once_outcome') {
+                $slot['once_outcome'] = $event['payload']['outcome'];
             } elseif ($event['type'] === 'worker_connection_lost') {
                 if (!$this->shutdownRequested && !$slot['retiring']) {
                     $slot['connection_lost'] = true;
-                    $this->report('warning', array(
+                    $reports[] = array('warning', array(
                         'message' => 'Worker slot ' . $slot['pool'] . ':' . $slot['slot'] . ' lost its queue connection.',
                     ));
                 }
             } elseif ($event['type'] === 'worker_exception' || $event['type'] === 'worker_fatal') {
-                $this->report('error', $event['payload']);
+                $reports[] = array('error', $event['payload']);
             }
 
             $this->forward($event);
+        }
+        foreach ($reports as $report) {
+            $this->report($report[0], $report[1]);
         }
     }
 
@@ -450,10 +466,15 @@ class CowMaster
         }
 
         foreach ($pids as $pid) {
+            if (isset($this->slots[$pid]['reap_status'])) {
+                $this->handleReapedProcess($pid, $this->slots[$pid]['reap_status']);
+                continue;
+            }
             $status = 0;
             if (pcntl_waitpid($pid, $status, WNOHANG) === $pid) {
                 if (isset($this->slots[$pid])) {
                     $this->slots[$pid]['reaped'] = true;
+                    $this->slots[$pid]['reap_status'] = $status;
                 } else {
                     $this->observer['reaped'] = true;
                 }
@@ -492,7 +513,7 @@ class CowMaster
             ($slot['connection_lost'] || $exitCode === WorkerChildRunner::EXIT_CONNECTION_LOST);
         $bootFailed = !$this->shutdownRequested && !$slot['retiring'] &&
             !$slot['started'] && $exitCode !== 0;
-        $needsBackoff = $connectionLost || $bootFailed;
+        $needsBackoff = $connectionLost || $bootFailed || $slot['read_failed'];
         if ($needsBackoff && (microtime(true) - $slot['spawned_at']) >= $this->connectionFailureResetSeconds()) {
             $this->connectionFailures[$slot['key']] = 0;
         }
@@ -500,8 +521,9 @@ class CowMaster
             ? 'connection_lost'
             : ($slot['finished'] ? 'completed' : ($slot['started'] ? 'crashed' : 'exited'));
 
-        if (!$this->shutdownRequested && $this->options->bool('stop_when_empty') && !$slot['started']) {
-            if ($exitCode === 0 && $slot['empty_probe_at'] !== null) {
+        if (!$this->shutdownRequested && !$this->paused && $this->options->bool('stop_when_empty') && !$slot['started']) {
+            if ($exitCode === 0 && $slot['empty_probe_at'] !== null &&
+                $slot['empty_probe_at'] >= $this->acceptEmptyProbesAfter) {
                 $this->emptySlots[$slot['key']] = $slot['empty_probe_at'];
             } else {
                 $this->emptySlots = array();
@@ -549,28 +571,16 @@ class CowMaster
         ));
 
         if ($this->options->bool('once')) {
-            $this->requestShutdown($exitCode === 0 ? 'once_completed' : 'fatal');
+            $reason = 'fatal';
+            if ($exitCode === 0 && $slot['once_outcome'] === 'skipped') {
+                $reason = 'once_skipped';
+            } elseif ($exitCode === 0 && ($slot['started'] || $slot['once_outcome'] === 'completed')) {
+                $reason = 'once_completed';
+            }
+            $this->requestShutdown($reason);
         }
 
-        $workerCount = $this->options->integer('workers', 1);
-        $this->discardEarlyEmptyProbes();
-        if (!$this->paused && !$this->shutdownRequested && $this->options->bool('stop_when_empty') &&
-            count($this->emptySlots) >= $workerCount && !$this->hasActiveJobs()) {
-            if ($this->emptySince === null) {
-                $this->emptySince = microtime(true);
-            }
-            $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
-            if ((microtime(true) - $this->emptySince) >= $emptyFor) {
-                $this->requestShutdown('queue_empty');
-            } else {
-                $this->emptySlots = array();
-                $nextProbe = microtime(true) + max(0.1, $this->options->integer('sleep', 1));
-                $poolName = $this->options->get('name', 'default');
-                for ($number = 1; $number <= $workerCount; $number++) {
-                    $this->nextSpawnAt[$this->slotKey($poolName, $number)] = $nextProbe;
-                }
-            }
-        }
+        $this->evaluateEmptyProbes(microtime(true));
 
         $maximumJobs = $this->options->integer('max_jobs');
         if ($maximumJobs > 0 && $this->jobsStarted >= $maximumJobs && !$this->slots) {
@@ -578,7 +588,34 @@ class CowMaster
         }
     }
 
-    private function discardEarlyEmptyProbes()
+    private function evaluateEmptyProbes($now)
+    {
+        if ($this->paused || $this->pauseSignal !== null || $this->shutdownRequested || !$this->options->bool('stop_when_empty')) {
+            return;
+        }
+        $this->discardEarlyEmptyProbes($now);
+        $workerCount = $this->options->integer('workers', 1);
+        if (count($this->emptySlots) < $workerCount || $this->hasActiveJobs()) {
+            return;
+        }
+        if ($this->emptySince === null) {
+            $this->emptySince = $now;
+        }
+        $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
+        if ($now >= $this->emptySince + $emptyFor) {
+            $this->requestShutdown('queue_empty');
+            return;
+        }
+
+        $this->emptySlots = array();
+        $nextProbe = $now + max(0.1, $this->options->integer('sleep', 1));
+        $poolName = $this->options->get('name', 'default');
+        for ($number = 1; $number <= $workerCount; $number++) {
+            $this->nextSpawnAt[$this->slotKey($poolName, $number)] = $nextProbe;
+        }
+    }
+
+    private function discardEarlyEmptyProbes($now)
     {
         $interval = $this->options->integer('stop_when_empty_for');
         if ($interval <= 0 || $this->emptySince === null) {
@@ -586,7 +623,7 @@ class CowMaster
         }
 
         $deadline = $this->emptySince + $interval;
-        if (microtime(true) >= $deadline) {
+        if ($now >= $deadline) {
             foreach ($this->emptySlots as $slot => $probedAt) {
                 if ($probedAt < $deadline) {
                     unset($this->emptySlots[$slot]);
@@ -705,6 +742,27 @@ class CowMaster
         $this->observer = null;
     }
 
+    private function drainAfterFailure()
+    {
+        $this->reporter = null;
+        $this->shutdownRequested = true;
+        $this->shutdownReason = 'fatal';
+        $this->shutdownStartedAt = microtime(true);
+        $grace = (int) $this->application['config']->get('efficient-queues.process.shutdown_grace_seconds', 90);
+        $this->signalWorkers(SIGTERM);
+
+        try {
+            while ($this->slots && ($grace <= 0 || microtime(true) < $this->shutdownStartedAt + $grace + 2)) {
+                $this->pollChannels();
+                $this->reapChildren();
+                $this->advanceShutdown();
+            }
+            $this->finishObserver();
+        } catch (\Throwable $ignored) {
+            // The outer cleanup still reaps children and the original exception is propagated.
+        }
+    }
+
     private function terminateRemainingChildren()
     {
         $this->signalWorkers(SIGTERM);
@@ -791,7 +849,7 @@ class CowMaster
             $fallback = array();
             if (in_array($event['type'], array('job_started', 'job_finished', 'job_failed'), true)) {
                 $fallback = array_intersect_key($payload, array_flip(array(
-                    'master_id', 'worker_id', 'run_id', 'attempt', 'status', 'duration_ms',
+                    'master_id', 'worker_id', 'pool', 'run_id', 'attempt', 'status', 'duration_ms',
                 )));
             } elseif ($event['type'] === 'memory_sample') {
                 $fallback = array_intersect_key($payload, array_flip(array('master_id', 'totals', 'precise')));
@@ -848,10 +906,9 @@ class CowMaster
         if ($signal !== null) {
             $this->pauseSignal = null;
             $this->paused = $signal === SIGUSR2;
-            if ($this->paused) {
-                $this->emptySlots = array();
-                $this->emptySince = null;
-            }
+            $this->emptySlots = array();
+            $this->emptySince = null;
+            $this->acceptEmptyProbesAfter = microtime(true);
             $this->signalWorkers($signal);
             $this->report($this->paused ? 'master_paused' : 'master_resumed', array());
         }

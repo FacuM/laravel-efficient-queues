@@ -5,6 +5,7 @@ namespace FacuM\EfficientQueues\Tests\Compatibility;
 use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
 use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\EfficientQueuesServiceProvider;
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Orchestra\Testbench\TestCase;
 use RuntimeException;
 
@@ -40,6 +41,24 @@ class CompatibilityDisconnectingQueue
     public function pop($queue = null, $index = 0)
     {
         throw new RuntimeException('MySQL server has gone away');
+    }
+}
+
+class CompatibilitySlowJob implements ShouldQueue
+{
+    public $timeout = 1;
+    private $path;
+
+    public function __construct($path)
+    {
+        $this->path = $path;
+    }
+
+    public function handle()
+    {
+        file_put_contents($this->path, 'started');
+        sleep(3);
+        file_put_contents($this->path, 'finished');
     }
 }
 
@@ -128,6 +147,9 @@ class CompatibilitySmokeTest extends TestCase
 
         try {
             $kernel->call('down');
+            $this->assertSame(0, $kernel->call('queue:cow-work', $options + array('--once' => true)));
+            $this->assertNotFalse(strpos($kernel->output(), '"reason":"once_skipped"'), $kernel->output());
+            $this->assertSame('', file_get_contents($probePath));
             foreach (array('--stop-when-empty' => true, '--stop-when-empty-for' => 1) as $flag => $value) {
                 file_put_contents($probePath, '');
                 $arguments = $options + array($flag => $value);
@@ -161,6 +183,86 @@ class CompatibilitySmokeTest extends TestCase
             @unlink($probePath);
             @unlink($probePath . '.restart');
         }
+    }
+
+    public function testTimedRunHonorsLoopingVetoAndNativeTimeout()
+    {
+        $dbPath = tempnam(sys_get_temp_dir(), 'efficient-queues-compat-db-');
+        $jobPath = tempnam(sys_get_temp_dir(), 'efficient-queues-compat-job-');
+        $this->app['config']->set('database.connections.compat', array(
+            'driver' => 'sqlite', 'database' => $dbPath, 'prefix' => '',
+        ));
+        $this->app['config']->set('queue.connections.compat', array(
+            'driver' => 'database', 'connection' => 'compat', 'table' => 'jobs', 'queue' => 'default', 'retry_after' => 30,
+        ));
+        $database = $this->app['db']->connection('compat');
+        $database->getSchemaBuilder()->create('jobs', function ($table) {
+            $table->bigIncrements('id');
+            $table->string('queue')->index();
+            $table->text('payload');
+            $table->unsignedTinyInteger('attempts');
+            $table->unsignedInteger('reserved_at')->nullable();
+            $table->unsignedInteger('available_at');
+            $table->unsignedInteger('created_at');
+        });
+        $this->app['queue']->connection('compat')->push(new CompatibilitySlowJob($jobPath));
+        $veto = true;
+        $this->app['events']->listen('Illuminate\\Queue\\Events\\Looping', function () use (&$veto) {
+            if ($veto) {
+                return false;
+            }
+        });
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $args = array(
+            'connection' => 'compat', '--stop-when-empty-for' => 1, '--sleep' => 0,
+            '--max-time' => 2, '--max-jobs' => 1, '--json' => true, '--no-interaction' => true,
+        );
+        try {
+            $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--force' => true)));
+            $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'), $kernel->output());
+            $this->assertNull($database->table('jobs')->value('reserved_at'));
+            $this->assertSame(0, (int) $database->table('jobs')->value('attempts'));
+            $this->assertSame('', file_get_contents($jobPath));
+
+            $veto = false;
+            $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--timeout' => 15)));
+            $this->assertSame('started', file_get_contents($jobPath));
+            $this->assertNotFalse(strpos($kernel->output(), '"exit_signal":' . SIGKILL), $kernel->output());
+        } finally {
+            $this->app['db']->purge('compat');
+            @unlink($dbPath);
+            @unlink($jobPath);
+        }
+    }
+
+    public function testAQueueReadErrorDoesNotCountAsEmpty()
+    {
+        $this->app['queue']->addConnector('read-error', function () {
+            return new class extends CompatibilityDisconnectingQueueConnector {
+                public function connect(array $config)
+                {
+                    return new class extends CompatibilityDisconnectingQueue {
+                        public function pop($queue = null, $index = 0)
+                        {
+                            if ($queue === 'empty') {
+                                return null;
+                            }
+                            throw new RuntimeException('Synthetic queue read failure');
+                        }
+                    };
+                }
+            };
+        });
+        $this->app['config']->set('queue.connections.read-error', array('driver' => 'read-error'));
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $args = array(
+            'connection' => 'read-error', '--queue' => 'empty,failed', '--sleep' => 0,
+            '--max-time' => 2, '--json' => true, '--no-interaction' => true,
+        );
+        $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true)));
+        $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'), $kernel->output());
+        $this->assertSame(1, $kernel->call('queue:cow-work', $args + array('--once' => true)));
+        $this->assertNotFalse(strpos($kernel->output(), '"reason":"fatal"'), $kernel->output());
     }
 
     public function testLostQueueConnectionUsesBoundedRestartsAcrossLaravelVersions()
