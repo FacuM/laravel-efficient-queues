@@ -285,7 +285,14 @@ memory_event_increased() {
 capture_cgroup_memory() {
     local service=$1
     local destination=$2
-    compose_exec "$service" sh -lc 'cat /sys/fs/cgroup/memory.events; printf "memory.current "; cat /sys/fs/cgroup/memory.current; printf "memory.max "; cat /sys/fs/cgroup/memory.max' > "$destination"
+    compose_exec "$service" sh -lc 'cat /sys/fs/cgroup/memory.events; printf "memory.current "; cat /sys/fs/cgroup/memory.current; printf "memory.max "; cat /sys/fs/cgroup/memory.max; printf "memory.oom.group "; cat /sys/fs/cgroup/memory.oom.group' > "$destination"
+}
+
+capture_oom_checkpoint() {
+    local service=$1
+    local name=$2
+    capture_cgroup_memory "$service" "$results_directory/$name-after-kill-cgroup.txt" || true
+    compose_exec "$service" ps -eo pid,ppid,pgid,stat,rss,args > "$results_directory/$name-after-kill-processes.txt" || true
 }
 
 archive_events() {
@@ -527,6 +534,8 @@ run_cow_kernel_oom() {
     enqueue_fault delay cow-kernel-survivor 5
     enqueue_fault success cow-kernel-sentinel
     wait_for "kernel OOM kill event for COW" 30 memory_event_increased cow-oom oom_kill "$baseline_oom"
+    capture_oom_checkpoint cow-oom cow-kernel-oom
+    process_alive cow-oom "$master_pid" || fail "The COW master died in the cgroup OOM event."
     wait_for "COW kernel-OOM retry" 30 event_exists cow-kernel-fault finished 2
     wait_for "COW survivor completion" 15 event_exists cow-kernel-survivor finished 1
     wait_for "COW OOM sentinel completion" 15 event_exists cow-kernel-sentinel finished 1
@@ -566,6 +575,7 @@ run_official_kernel_oom() {
     enqueue_fault delay official-kernel-survivor 5
     enqueue_fault success official-kernel-sentinel
     wait_for "kernel OOM kill event for official worker" 30 memory_event_increased native-oom oom_kill "$baseline_oom"
+    capture_oom_checkpoint native-oom official-kernel-oom
     wait_for "official kernel-OOM retry" 30 event_exists official-kernel-fault finished 2
     wait_for "official OOM survivor completion" 15 event_exists official-kernel-survivor finished 1
     wait_for "official OOM sentinel completion" 15 event_exists official-kernel-sentinel finished 1

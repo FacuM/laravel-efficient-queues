@@ -2,6 +2,7 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Contracts\ForkSanitizer;
 use FacuM\EfficientQueues\Events\ChildBooting;
 use FacuM\EfficientQueues\Events\ChildFinished;
 use FacuM\EfficientQueues\Events\ObserverBooting;
@@ -383,6 +384,85 @@ class ProcessLifecycleTest extends TestCase
 
         foreach (array_unique($knownChildren) as $childPid) {
             $this->assertFileDoesNotExist('/proc/' . $childPid);
+        }
+    }
+
+    public function testFailedChildInitializationDoesNotInterruptOtherProcesses()
+    {
+        $this->app->instance(ForkSanitizer::class, new class($this->releasePath, $this->outputPath) implements ForkSanitizer {
+            private $triggerPath;
+            private $outputPath;
+
+            public function __construct($triggerPath, $outputPath)
+            {
+                $this->triggerPath = $triggerPath;
+                $this->outputPath = $outputPath;
+            }
+
+            public function beforeFork($application)
+            {
+            }
+
+            public function afterFork($application, $role)
+            {
+                if (@file_get_contents($this->triggerPath) === $role && @unlink($this->triggerPath)) {
+                    file_put_contents($this->outputPath, $role . '|' . getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
+                    throw new \RuntimeException('Configured child initialization failed.');
+                }
+            }
+        });
+        $this->app['config']->set('efficient-queues.fork_safety.sanitizers', array(ForkSanitizer::class));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--workers' => 2, '--max-time' => 25)));
+        }
+
+        $status = 0;
+        try {
+            $initial = $this->waitForProcessLayout($masterPid, 2, 8);
+            $this->assertCount(2, $initial['workers']);
+            $this->assertCount(1, $initial['observers']);
+            list($worker, $sibling) = $initial['workers'];
+            list($observer) = $initial['observers'];
+
+            file_put_contents($this->releasePath, 'worker');
+            posix_kill($worker, SIGTERM);
+            $this->assertTrue($this->waitForOutputPrefix('worker|', 5));
+            $failedWorker = (int) $this->parsedOutputLines()['worker'][0][1];
+            $this->assertTrue($this->waitForProcessesToDisappear(array($worker, $failedWorker), 5));
+
+            $afterWorker = $this->waitForReplacement($masterPid, $worker, 2, 8);
+            $this->assertCount(2, $afterWorker['workers']);
+            $this->assertContains($sibling, $afterWorker['workers']);
+            $this->assertSame(array($observer), $afterWorker['observers']);
+
+            file_put_contents($this->releasePath, 'observer');
+            posix_kill($observer, SIGTERM);
+            $this->assertTrue($this->waitForOutputPrefix('observer|', 5));
+            $failedObserver = (int) $this->parsedOutputLines()['observer'][0][1];
+            $this->assertTrue($this->waitForProcessesToDisappear(array($observer, $failedObserver), 5));
+
+            $afterObserver = $this->waitForObserverReplacement($masterPid, $observer, 2, 8);
+            $this->assertCount(1, $afterObserver['observers']);
+            $this->assertNotSame($observer, $afterObserver['observers'][0]);
+            $this->assertSame($afterWorker['workers'], $afterObserver['workers']);
+            $this->assertNoZombieChildren($masterPid);
+
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+            $this->assertTrue(pcntl_wifexited($status));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertTrue($this->waitForProcessesToDisappear(
+                array_merge($afterObserver['workers'], $afterObserver['observers']),
+                5
+            ));
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
         }
     }
 

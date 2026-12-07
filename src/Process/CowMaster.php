@@ -92,6 +92,7 @@ class CowMaster
             $this->report('warning', array('message' => $warning));
         }
 
+        $masterPid = getmypid();
         $this->installSignalHandlers();
         try {
             $this->spawnObserver();
@@ -110,8 +111,10 @@ class CowMaster
 
             $this->finishObserver();
         } finally {
-            $this->terminateRemainingChildren();
-            $this->restoreSignalHandlers();
+            if (getmypid() === $masterPid) {
+                $this->terminateRemainingChildren();
+                $this->restoreSignalHandlers();
+            }
         }
 
         return $this->shutdownReason === 'fatal' ? 1 : 0;
@@ -198,23 +201,10 @@ class CowMaster
         $workerKey = $slotKey . ':' . $generation;
         $workerId = $this->masterId . ':' . substr(hash('sha256', $workerKey), 0, 27);
         $masterPid = getmypid();
-        $pid = $this->forkChild();
-
-        if ($pid === -1) {
-            fclose($pair[0]);
-            fclose($pair[1]);
-            $this->requestShutdown('fatal');
-            $this->report('error', array('message' => 'Unable to fork worker slot ' . $slotNumber . '.'));
-            return;
-        }
-
-        if ($pid === 0) {
-            fclose($pair[0]);
-            $this->closeInheritedChannels();
-            $this->forkSafety->afterFork('worker');
-            $channel = new IpcChannel($pair[1], $this->maximumEventBytes(), true);
+        $pid = $this->forkChild($pair, 'worker', function (IpcChannel $channel) use ($poolName, $slotNumber, $workerOptions, $masterPid) {
             $runner = $this->application->make(WorkerChildRunner::class);
-            $status = $runner->run(
+
+            return $runner->run(
                 $this->masterId,
                 $slotNumber,
                 $workerOptions,
@@ -222,8 +212,14 @@ class CowMaster
                 $this->dynamicPools ? $poolName : null,
                 $masterPid
             );
-            $channel->close();
-            exit($status);
+        });
+
+        if ($pid === -1) {
+            fclose($pair[0]);
+            fclose($pair[1]);
+            $this->requestShutdown('fatal');
+            $this->report('error', array('message' => 'Unable to fork worker slot ' . $slotNumber . '.'));
+            return;
         }
 
         fclose($pair[1]);
@@ -262,7 +258,11 @@ class CowMaster
     private function spawnObserver()
     {
         $pair = IpcChannel::pair();
-        $pid = $this->forkChild();
+        $pid = $this->forkChild($pair, 'observer', function (IpcChannel $channel) {
+            $runner = $this->application->make(ObserverRunner::class);
+
+            return $runner->run($this->masterId, $channel);
+        });
 
         if ($pid === -1) {
             fclose($pair[0]);
@@ -270,17 +270,6 @@ class CowMaster
             $this->observerRestartAt = microtime(true) + $this->observerRestartDelay();
             $this->report('warning', array('message' => 'Unable to fork the observer process.'));
             return;
-        }
-
-        if ($pid === 0) {
-            fclose($pair[0]);
-            $this->closeInheritedChannels();
-            $this->forkSafety->afterFork('observer');
-            $channel = new IpcChannel($pair[1], $this->maximumEventBytes());
-            $runner = $this->application->make(ObserverRunner::class);
-            $status = $runner->run($this->masterId, $channel);
-            $channel->close();
-            exit($status);
         }
 
         fclose($pair[1]);
@@ -843,17 +832,43 @@ class CowMaster
         pcntl_async_signals($this->previousAsyncSignals);
     }
 
-    private function forkChild()
+    private function forkChild(array $pair, $role, callable $run)
     {
         $mask = array();
         pcntl_sigprocmask(SIG_BLOCK, $this->masterSignals(), $mask);
         $pid = pcntl_fork();
         if ($pid === 0) {
-            $this->resetChildSignalHandlers();
+            $this->runChild($pair, $role, $mask, $run);
         }
         pcntl_sigprocmask(SIG_SETMASK, $mask);
 
         return $pid;
+    }
+
+    private function runChild(array $pair, $role, array $mask, callable $run)
+    {
+        $channel = null;
+        $status = 1;
+        try {
+            $this->resetChildSignalHandlers();
+            pcntl_sigprocmask(SIG_SETMASK, $mask);
+            fclose($pair[0]);
+            $this->closeInheritedChannels();
+            $channel = new IpcChannel($pair[1], $this->maximumEventBytes(), $role === 'worker');
+            $this->forkSafety->afterFork($role);
+            $status = $run($channel);
+            $channel->close();
+        } catch (\Throwable $exception) {
+            $status = 1;
+            if ($channel) {
+                $channel->send($role === 'worker' ? 'worker_exception' : 'observer_error', array(
+                    'message' => 'The ' . $role . ' process exited with an unhandled exception.',
+                    'exception_class' => get_class($exception),
+                ));
+            }
+        } finally {
+            exit($status);
+        }
     }
 
     private function masterSignals()
