@@ -33,7 +33,11 @@ jobs:
         run: vendor/bin/phpunit --colors=always
 
       - name: Lint operational shell scripts
-        run: bash -n benchmarks/run.sh benchmarks/scripts/launch-official.sh benchmarks/scripts/run-inside-container.sh tests/faults/process-inspector.sh tests/faults/run.sh
+        run: |
+          for script in benchmarks/run.sh benchmarks/scripts/launch-official.sh benchmarks/scripts/run-inside-container.sh tests/faults/process-inspector.sh tests/faults/run.sh; do
+            bash -n "$script" || exit 1
+          done
+          sh -n tests/compatibility-run.sh
 
   fault-injection:
     name: Redis, process, and cgroup fault injection

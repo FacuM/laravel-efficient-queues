@@ -3,6 +3,7 @@
 namespace FacuM\EfficientQueues\Tests\Integration;
 
 use FacuM\EfficientQueues\Events\ChildBooting;
+use FacuM\EfficientQueues\Events\ChildFinished;
 use FacuM\EfficientQueues\Events\ObserverBooting;
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
 use FacuM\EfficientQueues\Tests\Fixtures\BlockingJob;
@@ -112,6 +113,39 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame(0, $status, Artisan::output());
         $this->assertGreaterThanOrEqual(2, microtime(true) - $startedAt);
         $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testEmptyIntervalRechecksTheQueueBeforeStopping()
+    {
+        $output = $this->outputPath;
+        $marker = $this->releasePath;
+        $this->app['events']->listen(ChildFinished::class, function () use ($output, $marker) {
+            if (!is_file($marker)) {
+                touch($marker);
+                file_put_contents($output, "first-probe\n", FILE_APPEND | LOCK_EX);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--stop-when-empty-for' => 1, '--sleep' => 2, '--max-time' => 8)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('first-probe', 5));
+            Bus::dispatch(new RecordingJob($this->outputPath));
+            $this->assertTrue($this->waitForExit($pid, $status, 10));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertCount(2, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        } finally {
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+        }
     }
 
     public function testFirstQueueRestartOnAnEmptySharedCacheDrainsTheMaster()

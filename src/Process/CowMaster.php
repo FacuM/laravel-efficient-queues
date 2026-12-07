@@ -373,7 +373,7 @@ class CowMaster
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty'] = true;
             } elseif ($event['type'] === 'worker_connection_lost') {
-                if (!$this->shutdownRequested) {
+                if (!$this->shutdownRequested && !$slot['retiring']) {
                     $slot['connection_lost'] = true;
                     $this->report('warning', array(
                         'message' => 'Worker slot ' . $slot['pool'] . ':' . $slot['slot'] . ' lost its queue connection.',
@@ -494,7 +494,7 @@ class CowMaster
         $slot = $this->slots[$pid];
         $exitCode = pcntl_wifexited($status) ? pcntl_wexitstatus($status) : null;
         $exitSignal = pcntl_wifsignaled($status) ? pcntl_wtermsig($status) : null;
-        $connectionLost = !$this->shutdownRequested &&
+        $connectionLost = !$this->shutdownRequested && !$slot['retiring'] &&
             ($slot['connection_lost'] || $exitCode === WorkerChildRunner::EXIT_CONNECTION_LOST);
         $bootFailed = !$this->shutdownRequested && !$slot['retiring'] &&
             !$slot['started'] && $exitCode !== 0;
@@ -559,7 +559,7 @@ class CowMaster
                 $this->emptySince = microtime(true);
             }
             $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
-            if ($emptyFor === 0) {
+            if ((microtime(true) - $this->emptySince) >= $emptyFor) {
                 $this->requestShutdown('queue_empty');
             } else {
                 $this->emptySlots = array();
@@ -617,12 +617,6 @@ class CowMaster
         $maximumJobs = $this->options->integer('max_jobs');
         if ($maximumJobs > 0 && $this->jobsStarted >= $maximumJobs && !$this->hasActiveJobs()) {
             $this->requestShutdown('max_jobs');
-        }
-
-        $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
-        if ($emptyFor > 0 && $this->emptySince !== null &&
-            (microtime(true) - $this->emptySince) >= $emptyFor && !$this->hasActiveJobs()) {
-            $this->requestShutdown('queue_empty');
         }
     }
 
