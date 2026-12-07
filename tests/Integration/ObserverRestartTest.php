@@ -67,11 +67,11 @@ class ObserverRestartTest extends TestCase
                 if ($this->checks === 1) {
                     throw new \RuntimeException('Cache temporarily unavailable.');
                 }
-                if ($this->checks === 5) {
+                if ($this->checks === 6) {
                     $this->peer->send('observer_shutdown');
                 }
 
-                $reads = array(11, '11', '22', new \stdClass());
+                $reads = array(11, '11', '22', '33', new \stdClass());
 
                 return $reads[$this->checks - 2];
             }
@@ -88,6 +88,7 @@ class ObserverRestartTest extends TestCase
                 array('restart_baseline', array('value' => 11)),
                 array('restart_requested', array('current' => 22)),
                 array('restart_requested', array('current' => 22)),
+                array('restart_requested', array('current' => 33)),
             ), $channel->writes);
         } finally {
             $peer->close();

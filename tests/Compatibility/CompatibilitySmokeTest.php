@@ -134,6 +134,9 @@ class CompatibilitySmokeTest extends TestCase
                             if (is_file($this->path . '.restart')) {
                                 app('cache')->put('illuminate:queue:restart', 123, 60);
                             }
+                            if (is_file($this->path . '.clear')) {
+                                app('cache')->forget('illuminate:queue:restart');
+                            }
                             return null;
                         }
                     };
@@ -183,8 +186,17 @@ class CompatibilitySmokeTest extends TestCase
                 $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
             }
 
-            touch($probePath . '.restart');
             $this->app['queue.worker']->setCache($this->app['cache.store']);
+            if (class_exists('Illuminate\\Queue\\WorkerStopReason')) {
+                app('cache')->put('illuminate:queue:restart', 321, 60);
+                touch($probePath . '.clear');
+                $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty + array('--rest' => 1)));
+                $output = $kernel->output();
+                $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
+                unlink($probePath . '.clear');
+            }
+
+            touch($probePath . '.restart');
             $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty));
             $output = $kernel->output();
             $this->assertNotFalse(strpos($output, '"reason":"queue_restart"'), $output);
@@ -192,6 +204,7 @@ class CompatibilitySmokeTest extends TestCase
             $kernel->call('up');
             @unlink($probePath);
             @unlink($probePath . '.restart');
+            @unlink($probePath . '.clear');
             @unlink($probePath . '.finished');
         }
     }

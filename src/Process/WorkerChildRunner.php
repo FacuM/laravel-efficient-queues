@@ -97,9 +97,9 @@ class WorkerChildRunner
             }
 
             $workerOptions = $this->optionsFactory->make($commandOptions);
-            if ($commandOptions->bool('stop_when_empty') &&
-                !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
-                $state['restart_marker'] = $this->readRestartMarker();
+            if (!$commandOptions->bool('once') && ($commandOptions->bool('stop_when_empty') ||
+                class_exists('Illuminate\\Queue\\WorkerStopReason'))) {
+                $state['restart_marker'] = QueueRestartMarker::read($this->application);
             }
             if ($commandOptions->bool('once')) {
                 $status = 0;
@@ -238,7 +238,7 @@ class WorkerChildRunner
                     $reason = $event->reason->name;
                     $state['stopped_for_empty'] = in_array($reason, array('QueueEmpty', 'QueueEmptyFor'), true);
                     if ($reason === 'ReceivedRestartSignal') {
-                        $channel->send('restart_requested');
+                        $this->reportChangedRestartMarker($channel, $state['restart_marker']);
                     }
                 } elseif (isset($event->status) && (int) $event->status !== 0) {
                     $state['stopped_for_empty'] = false;
@@ -378,15 +378,9 @@ class WorkerChildRunner
             return;
         }
 
-        if ($state['restart_marker'] !== null) {
-            $current = $this->readRestartMarker();
-            if ($current !== null && $current['value'] != $state['restart_marker']['value']) {
-                $state['stopped_for_empty'] = false;
-                if ($current['value'] !== null) {
-                    $channel->send('restart_requested');
-                }
-                return;
-            }
+        if ($this->reportChangedRestartMarker($channel, $state['restart_marker'])) {
+            $state['stopped_for_empty'] = false;
+            return;
         }
 
         if ($startedAt === null) {
@@ -401,13 +395,20 @@ class WorkerChildRunner
         ));
     }
 
-    private function readRestartMarker()
+    private function reportChangedRestartMarker(IpcChannel $channel, $baseline)
     {
-        try {
-            return array('value' => $this->application->make('cache')->get('illuminate:queue:restart'));
-        } catch (\Throwable $exception) {
-            return null;
+        if ($baseline === null) {
+            return false;
         }
+        $current = QueueRestartMarker::read($this->application);
+        if ($current === null || $current['value'] === $baseline['value']) {
+            return false;
+        }
+        if ($current['value'] !== null) {
+            $channel->send('restart_requested', array('current' => $current['value']));
+        }
+
+        return true;
     }
 
     private function finishPendingException(IpcChannel $channel, array &$state)

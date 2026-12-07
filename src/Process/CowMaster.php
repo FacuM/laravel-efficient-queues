@@ -373,7 +373,7 @@ class CowMaster
                 }
                 $reports[] = array($event['type'], $event['payload']);
             } elseif ($event['type'] === 'restart_requested') {
-                $this->requestShutdown('queue_restart');
+                $this->handleRestartRequest($event['payload']);
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
                     ? (float) $event['payload']['probe_started_at']
@@ -415,14 +415,20 @@ class CowMaster
                     $this->requestShutdown('queue_restart');
                 }
             } elseif ($event['type'] === 'restart_requested') {
-                if (isset($payload['current']) && $payload['current'] !== $this->restartBaseline) {
-                    $this->requestShutdown('queue_restart');
-                }
+                $this->handleRestartRequest($payload);
             } elseif ($event['type'] === 'observer_error') {
                 $this->report('warning', $payload);
             } elseif ($event['type'] === 'pool_topology' && $this->dynamicPools) {
                 $this->applyPoolTopology(isset($payload['pools']) ? $payload['pools'] : array());
             }
+        }
+    }
+
+    private function handleRestartRequest(array $payload)
+    {
+        $marker = $payload['current'] ?? null;
+        if (is_int($marker) && $marker >= 0 && $marker !== $this->restartBaseline) {
+            $this->requestShutdown('queue_restart');
         }
     }
 

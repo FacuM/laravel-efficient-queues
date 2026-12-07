@@ -46,7 +46,7 @@ class ObserverRunner
         $restartBaseline = null;
         $hasRestartBaseline = false;
         $sentRestartBaseline = false;
-        $pendingRestart = null;
+        $pendingRestarts = array();
         $queueContext = array();
         $flushInterval = max(0.01, ((int) $this->config('telemetry.flush_interval_milliseconds', 250)) / 1000);
         $batchSize = max(1, (int) $this->config('telemetry.batch_size', 100));
@@ -94,23 +94,24 @@ class ObserverRunner
             }
 
             if (($now - $lastRestartCheck) >= 1) {
-                $restartRead = $this->readRestartMarker();
+                $restartRead = QueueRestartMarker::read($this->application);
                 if ($restartRead !== null) {
                     $restartValue = $restartRead['value'];
                     if (!$hasRestartBaseline) {
                         $restartBaseline = $restartValue;
                         $hasRestartBaseline = true;
-                    } elseif ($pendingRestart === null && $restartValue !== null && $restartValue !== $restartBaseline) {
-                        $pendingRestart = $restartValue;
+                    } elseif ($restartValue !== null && $restartValue !== $restartBaseline &&
+                        !in_array($restartValue, $pendingRestarts, true)) {
+                        // Keep the in-flight request and the latest distinct marker during IPC retries.
+                        $pendingRestarts[$pendingRestarts ? 1 : 0] = $restartValue;
                     }
                 }
                 if ($hasRestartBaseline && !$sentRestartBaseline) {
                     $sentRestartBaseline = $channel->send('restart_baseline', array('value' => $restartBaseline));
                 }
-                if ($sentRestartBaseline && $pendingRestart !== null &&
-                    $channel->send('restart_requested', array('current' => $pendingRestart))) {
-                    $restartBaseline = $pendingRestart;
-                    $pendingRestart = null;
+                if ($sentRestartBaseline && $pendingRestarts &&
+                    $channel->send('restart_requested', array('current' => $pendingRestarts[0]))) {
+                    $restartBaseline = array_shift($pendingRestarts);
                 }
                 $lastRestartCheck = $now;
             }
@@ -135,26 +136,6 @@ class ObserverRunner
         }
 
         return 0;
-    }
-
-    private function readRestartMarker()
-    {
-        try {
-            $value = $this->application->make('cache')->get('illuminate:queue:restart');
-        } catch (\Throwable $exception) {
-            return null;
-        }
-
-        // Laravel writes a Unix timestamp.
-        if (is_int($value) && $value >= 0) {
-            return array('value' => $value);
-        }
-        if (is_string($value) && (string) (int) $value === $value && (int) $value >= 0) {
-            return array('value' => (int) $value);
-        }
-
-        // The read succeeded, but there is no valid marker. Only a failed read returns null.
-        return array('value' => null);
     }
 
     private function resolveStore(IpcChannel $channel)
