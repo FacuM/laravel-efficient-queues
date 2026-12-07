@@ -33,12 +33,15 @@ class CowMaster
     private $observer;
     private $observerRestartAt = 0;
     private $restartBaseline;
+    private $hasRestartBaseline = false;
     private $shutdownRequested = false;
     private $shutdownReason = null;
     private $shutdownStartedAt;
-    private $signalsInstalled = false;
+    private $previousSignalHandlers = array();
+    private $previousAsyncSignals;
+    private $shutdownSignal;
+    private $pauseSignal;
     private $paused = false;
-    private $childChanged = false;
     private $jobsStarted = 0;
     private $jobsFinished = 0;
     private $emptySlots = array();
@@ -81,35 +84,42 @@ class CowMaster
         $this->dispatch(new ZygotePreparing($this->masterId));
         $this->preloader->preload();
 
-        $warnings = $this->forkSafety->seal();
+        $this->forkSafety->seal();
+        $this->baselineMemory = $this->memoryReader->read(getmypid());
+        $this->dispatch(new ZygoteSealed($this->masterId, $this->baselineMemory));
+        $warnings = array_unique($this->forkSafety->verifySeal());
         foreach ($warnings as $warning) {
             $this->report('warning', array('message' => $warning));
         }
 
-        $this->baselineMemory = $this->memoryReader->read(getmypid());
-        $this->dispatch(new ZygoteSealed($this->masterId, $this->baselineMemory));
         $this->installSignalHandlers();
-        $this->spawnObserver();
-        $this->emitMasterStarted();
+        try {
+            $this->spawnObserver();
+            $this->emitMasterStarted();
 
-        while (!$this->canExit()) {
-            $this->applyLimits();
-            $this->ensureSlots();
-            $this->pollChannels();
-            $this->reapChildren();
-            $this->sampleMemoryIfDue();
-            $this->restartObserverIfDue();
-            $this->advanceShutdown();
+            while (!$this->canExit()) {
+                $this->applySignals();
+                $this->applyLimits();
+                $this->ensureSlots();
+                $this->pollChannels();
+                $this->reapChildren();
+                $this->sampleMemoryIfDue();
+                $this->restartObserverIfDue();
+                $this->advanceShutdown();
+            }
+
+            $this->finishObserver();
+        } finally {
+            $this->terminateRemainingChildren();
+            $this->restoreSignalHandlers();
         }
-
-        $this->finishObserver();
 
         return $this->shutdownReason === 'fatal' ? 1 : 0;
     }
 
     private function ensureSlots()
     {
-        if ($this->shutdownRequested || $this->paused) {
+        if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->paused) {
             return;
         }
 
@@ -132,6 +142,9 @@ class CowMaster
                 continue;
             }
             $this->spawnWorker($poolName, $slot, $this->options);
+            if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->pauseSignal === SIGUSR2) {
+                return;
+            }
         }
     }
 
@@ -153,6 +166,9 @@ class CowMaster
                     continue;
                 }
                 $this->spawnWorker($pool['name'], $slot, $poolOptions);
+                if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->pauseSignal === SIGUSR2) {
+                    return;
+                }
             }
         }
     }
@@ -179,8 +195,10 @@ class CowMaster
         $pair = IpcChannel::pair();
         $slotKey = $this->slotKey($poolName, $slotNumber);
         $generation = isset($this->generations[$slotKey]) ? $this->generations[$slotKey] + 1 : 1;
-        $workerId = $this->masterId . ':' . $poolName . ':' . $slotNumber . ':' . $generation;
-        $pid = pcntl_fork();
+        $workerKey = $slotKey . ':' . $generation;
+        $workerId = $this->masterId . ':' . substr(hash('sha256', $workerKey), 0, 27);
+        $masterPid = getmypid();
+        $pid = $this->forkChild();
 
         if ($pid === -1) {
             fclose($pair[0]);
@@ -193,7 +211,6 @@ class CowMaster
         if ($pid === 0) {
             fclose($pair[0]);
             $this->closeInheritedChannels();
-            $this->resetChildSignalHandlers();
             $this->forkSafety->afterFork('worker');
             $channel = new IpcChannel($pair[1], $this->maximumEventBytes(), true);
             $runner = $this->application->make(WorkerChildRunner::class);
@@ -202,7 +219,8 @@ class CowMaster
                 $slotNumber,
                 $workerOptions,
                 $channel,
-                $this->dynamicPools ? $poolName : null
+                $this->dynamicPools ? $poolName : null,
+                $masterPid
             );
             $channel->close();
             exit($status);
@@ -244,7 +262,7 @@ class CowMaster
     private function spawnObserver()
     {
         $pair = IpcChannel::pair();
-        $pid = pcntl_fork();
+        $pid = $this->forkChild();
 
         if ($pid === -1) {
             fclose($pair[0]);
@@ -257,7 +275,6 @@ class CowMaster
         if ($pid === 0) {
             fclose($pair[0]);
             $this->closeInheritedChannels();
-            $this->resetChildSignalHandlers();
             $this->forkSafety->afterFork('observer');
             $channel = new IpcChannel($pair[1], $this->maximumEventBytes());
             $runner = $this->application->make(ObserverRunner::class);
@@ -300,9 +317,15 @@ class CowMaster
 
         $write = null;
         $except = null;
+        $streams = $read;
         $changed = @stream_select($read, $write, $except, 0, 200000);
-        if (!$changed) {
+        if ($changed === 0) {
             return;
+        }
+        if ($changed === false) {
+            // PHP's select can reject descriptors above FD_SETSIZE. All the channels are nonblocking.
+            usleep(50000);
+            $read = $streams;
         }
 
         foreach ($read as $stream) {
@@ -353,7 +376,7 @@ class CowMaster
                 if (!$this->shutdownRequested) {
                     $slot['connection_lost'] = true;
                     $this->report('warning', array(
-                        'message' => 'Worker slot ' . $slot['pool'] . ':' . $slot['slot'] . ' lost its queue connection and will be replaced with backoff.',
+                        'message' => 'Worker slot ' . $slot['pool'] . ':' . $slot['slot'] . ' lost its queue connection.',
                     ));
                 }
             } elseif ($event['type'] === 'worker_exception' || $event['type'] === 'worker_fatal') {
@@ -370,8 +393,9 @@ class CowMaster
             $payload = isset($event['payload']) ? $event['payload'] : array();
             if ($event['type'] === 'restart_baseline') {
                 $value = isset($payload['value']) ? $payload['value'] : null;
-                if ($this->restartBaseline === null) {
+                if (!$this->hasRestartBaseline) {
                     $this->restartBaseline = $value;
+                    $this->hasRestartBaseline = true;
                 } elseif ($value !== null && $value != $this->restartBaseline) {
                     $this->requestShutdown('queue_restart');
                 }
@@ -409,7 +433,7 @@ class CowMaster
             }
 
             $slot['retiring'] = true;
-            if (!$slot['started']) {
+            if (!$slot['started'] && empty($slot['reaped'])) {
                 @posix_kill($pid, SIGTERM);
             }
         }
@@ -426,20 +450,28 @@ class CowMaster
 
     private function reapChildren()
     {
-        do {
+        $pids = array_keys($this->slots);
+        if ($this->observer) {
+            $pids[] = $this->observer['pid'];
+        }
+
+        foreach ($pids as $pid) {
             $status = 0;
-            $pid = pcntl_waitpid(-1, $status, WNOHANG);
-            if ($pid > 0) {
+            if (pcntl_waitpid($pid, $status, WNOHANG) === $pid) {
+                if (isset($this->slots[$pid])) {
+                    $this->slots[$pid]['reaped'] = true;
+                } else {
+                    $this->observer['reaped'] = true;
+                }
                 $this->handleReapedProcess($pid, $status);
             }
-        } while ($pid > 0);
-
-        $this->childChanged = false;
+        }
     }
 
     private function handleReapedProcess($pid, $status)
     {
         if ($this->observer && $pid === $this->observer['pid']) {
+            $this->handleObserverEvents($this->observer['channel']->receive());
             $this->observer['channel']->close();
             $this->observer = null;
             if (!$this->shutdownRequested) {
@@ -464,7 +496,10 @@ class CowMaster
         $exitSignal = pcntl_wifsignaled($status) ? pcntl_wtermsig($status) : null;
         $connectionLost = !$this->shutdownRequested &&
             ($slot['connection_lost'] || $exitCode === WorkerChildRunner::EXIT_CONNECTION_LOST);
-        if ($connectionLost && (microtime(true) - $slot['spawned_at']) >= $this->connectionFailureResetSeconds()) {
+        $bootFailed = !$this->shutdownRequested && !$slot['retiring'] &&
+            !$slot['started'] && $exitCode !== 0;
+        $needsBackoff = $connectionLost || $bootFailed;
+        if ($needsBackoff && (microtime(true) - $slot['spawned_at']) >= $this->connectionFailureResetSeconds()) {
             $this->connectionFailures[$slot['key']] = 0;
         }
         $state = $connectionLost
@@ -492,7 +527,7 @@ class CowMaster
         $slot['channel']->close();
         unset($this->slots[$pid]);
         $restartDelay = max(0, $this->options->integer('rest'));
-        if ($connectionLost) {
+        if ($needsBackoff) {
             $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['key']));
         }
         $this->nextSpawnAt[$slot['key']] = microtime(true) + $restartDelay;
@@ -515,7 +550,7 @@ class CowMaster
         ));
 
         if ($this->options->bool('once')) {
-            $this->requestShutdown('once_completed');
+            $this->requestShutdown($exitCode === 0 ? 'once_completed' : 'fatal');
         }
 
         $workerCount = $this->options->integer('workers', 1);
@@ -524,7 +559,7 @@ class CowMaster
                 $this->emptySince = microtime(true);
             }
             $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
-            if ($emptyFor === 0 || !$this->masterMustEnforceEmptyDuration()) {
+            if ($emptyFor === 0) {
                 $this->requestShutdown('queue_empty');
             } else {
                 $this->emptySlots = array();
@@ -585,8 +620,7 @@ class CowMaster
         }
 
         $emptyFor = max(0, $this->options->integer('stop_when_empty_for'));
-        if ($this->options->bool('stop_when_empty') && $this->masterMustEnforceEmptyDuration() &&
-            $emptyFor > 0 && $this->emptySince !== null &&
+        if ($emptyFor > 0 && $this->emptySince !== null &&
             (microtime(true) - $this->emptySince) >= $emptyFor && !$this->hasActiveJobs()) {
             $this->requestShutdown('queue_empty');
         }
@@ -603,9 +637,7 @@ class CowMaster
         $this->dispatch(new MasterStopping($this->masterId, $reason));
         $this->report('master_stopping', array('reason' => $reason));
 
-        foreach ($this->slots as $slot) {
-            @posix_kill($slot['pid'], SIGTERM);
-        }
+        $this->signalWorkers(SIGTERM);
     }
 
     private function advanceShutdown()
@@ -622,9 +654,7 @@ class CowMaster
             return;
         }
 
-        foreach ($this->slots as $slot) {
-            @posix_kill($slot['pid'], SIGKILL);
-        }
+        $this->signalWorkers(SIGKILL);
     }
 
     private function canExit()
@@ -659,10 +689,50 @@ class CowMaster
             }
             usleep(20000);
         }
-        @posix_kill($this->observer['pid'], SIGTERM);
-        pcntl_waitpid($this->observer['pid'], $status);
-        $this->observer['channel']->close();
+        $this->stopAndReap($this->observer);
         $this->observer = null;
+    }
+
+    private function terminateRemainingChildren()
+    {
+        $this->signalWorkers(SIGTERM);
+        $grace = (int) $this->application['config']->get('efficient-queues.process.shutdown_grace_seconds', 90);
+        $deadline = microtime(true) + $grace;
+        while ($this->slots && ($grace <= 0 || microtime(true) < $deadline)) {
+            foreach ($this->slots as $pid => $slot) {
+                $result = pcntl_waitpid($pid, $status, WNOHANG);
+                if ($result === $pid || ($result === -1 && pcntl_get_last_error() === PCNTL_ECHILD)) {
+                    $slot['channel']->close();
+                    unset($this->slots[$pid]);
+                } else {
+                    // Keep child event writes from blocking while the job drains.
+                    $slot['channel']->receive();
+                }
+            }
+            if ($this->slots) {
+                usleep(20000);
+            }
+        }
+        foreach ($this->slots as $slot) {
+            $this->stopAndReap($slot);
+        }
+        $this->slots = array();
+        if ($this->observer) {
+            $this->stopAndReap($this->observer);
+            $this->observer = null;
+        }
+    }
+
+    private function stopAndReap(array $process)
+    {
+        $pid = $process['pid'];
+        if (empty($process['reaped'])) {
+            @posix_kill($pid, SIGKILL);
+            do {
+                $result = pcntl_waitpid($pid, $status);
+            } while ($result === -1 && pcntl_get_last_error() === PCNTL_EINTR);
+        }
+        $process['channel']->close();
     }
 
     private function restartObserverIfDue()
@@ -692,6 +762,7 @@ class CowMaster
             'queues' => $this->options->get('queue'),
             'workers' => $this->dynamicPools ? $this->desiredWorkerCount() : $this->options->integer('workers', 1),
             'pools' => $pools,
+            'started_at' => gmdate('Y-m-d\TH:i:s\Z', (int) $this->startedAt),
             'package_version' => EfficientQueues::VERSION,
             'php_version' => PHP_VERSION,
             'laravel_version' => method_exists($this->application, 'version') ? $this->application->version() : null,
@@ -705,7 +776,15 @@ class CowMaster
     {
         if ($this->observer && $this->observer['channel']->isOpen()) {
             $payload = isset($event['payload']) && is_array($event['payload']) ? $event['payload'] : array();
-            $this->observer['channel']->send($event['type'], $payload);
+            $fallback = array();
+            if (in_array($event['type'], array('job_started', 'job_finished', 'job_failed'), true)) {
+                $fallback = array_intersect_key($payload, array_flip(array(
+                    'master_id', 'worker_id', 'run_id', 'attempt', 'status', 'duration_ms',
+                )));
+            } elseif ($event['type'] === 'memory_sample') {
+                $fallback = array_intersect_key($payload, array_flip(array('master_id', 'totals', 'precise')));
+            }
+            $this->observer['channel']->send($event['type'], $payload, $fallback);
         }
     }
 
@@ -728,38 +807,69 @@ class CowMaster
 
     private function installSignalHandlers()
     {
-        if ($this->signalsInstalled) {
-            return;
+        $this->previousAsyncSignals = pcntl_async_signals();
+        foreach ($this->masterSignals() as $signal) {
+            $this->previousSignalHandlers[$signal] = pcntl_signal_get_handler($signal);
         }
         pcntl_async_signals(true);
-        pcntl_signal(SIGTERM, function () {
-            $this->requestShutdown('sigterm');
-        });
-        pcntl_signal(SIGINT, function () {
-            $this->requestShutdown('sigint');
-        });
-        pcntl_signal(SIGQUIT, function () {
-            $this->requestShutdown('sigquit');
-        });
-        pcntl_signal(SIGUSR2, function () {
-            $this->paused = true;
-            $this->signalWorkers(SIGUSR2);
-            $this->report('master_paused', array());
-        });
-        pcntl_signal(SIGCONT, function () {
-            $this->paused = false;
-            $this->signalWorkers(SIGCONT);
-            $this->report('master_resumed', array());
-        });
-        pcntl_signal(SIGCHLD, function () {
-            $this->childChanged = true;
-        });
-        $this->signalsInstalled = true;
+        foreach (array(SIGTERM => 'sigterm', SIGINT => 'sigint', SIGQUIT => 'sigquit') as $signal => $reason) {
+            pcntl_signal($signal, function () use ($reason) {
+                if ($this->shutdownSignal === null) {
+                    $this->shutdownSignal = $reason;
+                }
+            });
+        }
+        foreach (array(SIGUSR2, SIGCONT) as $signal) {
+            pcntl_signal($signal, function ($received) {
+                $this->pauseSignal = $received;
+            });
+        }
+        pcntl_signal(SIGCHLD, SIG_DFL);
+    }
+
+    private function applySignals()
+    {
+        if ($this->shutdownSignal !== null) {
+            $this->requestShutdown($this->shutdownSignal);
+        }
+        $signal = $this->pauseSignal;
+        if ($signal !== null) {
+            $this->pauseSignal = null;
+            $this->paused = $signal === SIGUSR2;
+            $this->signalWorkers($signal);
+            $this->report($this->paused ? 'master_paused' : 'master_resumed', array());
+        }
+    }
+
+    private function restoreSignalHandlers()
+    {
+        foreach ($this->previousSignalHandlers as $signal => $handler) {
+            pcntl_signal($signal, $handler);
+        }
+        pcntl_async_signals($this->previousAsyncSignals);
+    }
+
+    private function forkChild()
+    {
+        $mask = array();
+        pcntl_sigprocmask(SIG_BLOCK, $this->masterSignals(), $mask);
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            $this->resetChildSignalHandlers();
+        }
+        pcntl_sigprocmask(SIG_SETMASK, $mask);
+
+        return $pid;
+    }
+
+    private function masterSignals()
+    {
+        return array(SIGTERM, SIGINT, SIGQUIT, SIGUSR2, SIGCONT, SIGCHLD);
     }
 
     private function resetChildSignalHandlers()
     {
-        foreach (array(SIGTERM, SIGINT, SIGQUIT, SIGUSR2, SIGCONT, SIGCHLD, SIGALRM) as $signal) {
+        foreach (array_merge($this->masterSignals(), array(SIGALRM)) as $signal) {
             pcntl_signal($signal, SIG_DFL);
         }
         pcntl_async_signals(true);
@@ -768,7 +878,9 @@ class CowMaster
     private function signalWorkers($signal)
     {
         foreach ($this->slots as $slot) {
-            @posix_kill($slot['pid'], $signal);
+            if (empty($slot['reaped'])) {
+                @posix_kill($slot['pid'], $signal);
+            }
         }
     }
 
@@ -856,11 +968,6 @@ class CowMaster
             'efficient-queues.process.connection_failure_reset_seconds',
             30
         ));
-    }
-
-    private function masterMustEnforceEmptyDuration()
-    {
-        return !property_exists('Illuminate\\Queue\\WorkerOptions', 'stopWhenEmptyFor');
     }
 
     private function dispatch($event)

@@ -71,6 +71,45 @@ class TelemetryStoreTest extends TestCase
         $response->assertJsonPath('recent_jobs.0.job_name', 'App\\Jobs\\ReportJob');
     }
 
+    public function testFleetSummaryIsIndependentOfDashboardRowLimits()
+    {
+        $db = $this->app['db']->connection('sqlite');
+        for ($index = 1; $index <= 51; $index++) {
+            $db->table('efficient_queue_masters')->insert(array(
+                'id' => 'master-' . $index, 'status' => 'running', 'last_pss_kb' => 100,
+            ));
+        }
+        for ($index = 1; $index <= 501; $index++) {
+            $db->table('efficient_queue_workers')->insert(array(
+                'id' => 'worker-' . $index, 'master_id' => 'master-1', 'slot' => $index, 'state' => 'running',
+            ));
+        }
+
+        $snapshot = $this->app->make(TelemetryStoreFactory::class)->make()->snapshot();
+
+        $this->assertCount(50, $snapshot['masters']);
+        $this->assertCount(500, $snapshot['workers']);
+        $this->assertSame(51, $snapshot['summary']['masters']);
+        $this->assertSame(501, $snapshot['summary']['workers']);
+        $this->assertSame(501, $snapshot['summary']['running_jobs']);
+        $this->assertSame(5100, $snapshot['summary']['pss_kb']);
+    }
+
+    public function testObserverReplayRetainsTheOriginalMasterStartTime()
+    {
+        $store = $this->app->make(TelemetryStoreFactory::class)->make();
+        $started = $this->events()[0];
+        $started['payload']['started_at'] = $started['timestamp'];
+        $store->persist(array($started));
+
+        $started['timestamp'] = '2026-08-07T08:00:00Z';
+        $store->persist(array($started));
+
+        $master = $store->snapshot()['masters'][0];
+        $this->assertSame('2026-08-07 07:00:00', $master['started_at']);
+        $this->assertSame('2026-08-07 08:00:00', $master['heartbeat_at']);
+    }
+
     public function testItPrunesExpiredHistory()
     {
         $store = $this->app->make(TelemetryStoreFactory::class)->make();
@@ -80,6 +119,14 @@ class TelemetryStoreTest extends TestCase
 
         $this->assertGreaterThanOrEqual(3, $deleted);
         $this->assertCount(0, $store->snapshot(20)['recent_jobs']);
+    }
+
+    public function testPoolMigrationRollsBackAndCanBeReapplied()
+    {
+        $this->assertSame(0, Artisan::call('migrate:rollback', array('--step' => 1, '--force' => true)));
+        $this->assertFalse(Schema::hasColumn('efficient_queue_workers', 'pool_name'));
+        $this->assertSame(0, Artisan::call('migrate', array('--force' => true)));
+        $this->assertTrue(Schema::hasColumn('efficient_queue_workers', 'pool_name'));
     }
 
     private function events()

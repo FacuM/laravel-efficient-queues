@@ -37,6 +37,15 @@ class LifecycleJob implements ShouldQueue
             return;
         }
 
+        if ($this->mode === 'nested-fail') {
+            \Illuminate\Support\Facades\Bus::dispatchSync(new RecordingJob($this->outputPath));
+            throw new \RuntimeException('The queued job failed after synchronous work.');
+        }
+
+        if ($this->mode === 'long-error') {
+            throw new \RuntimeException(str_repeat('long job exception ', 200));
+        }
+
         if ($this->mode === 'fail') {
             throw new RuntimeException('Lifecycle fixture failure: token=secret-value');
         }

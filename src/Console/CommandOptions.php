@@ -29,6 +29,7 @@ class CommandOptions
         $values['workers'] = max(1, (int) ($values['workers'] ?: $defaultWorkers));
         $values['queue'] = $values['queue'] ?: null;
         $values['name'] = $values['name'] ?: 'default';
+        $values['stop_when_empty'] = $values['stop_when_empty'] || (int) $values['stop_when_empty_for'] > 0;
 
         return new static($values);
     }

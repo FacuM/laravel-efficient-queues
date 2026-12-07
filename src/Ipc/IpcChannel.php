@@ -8,6 +8,7 @@ class IpcChannel
 {
     private $stream;
     private $buffer = '';
+    private $partialWrite = false;
     private $maximumBytes;
     private $clock;
 
@@ -37,7 +38,7 @@ class IpcChannel
         return $pair;
     }
 
-    public function send($type, array $payload = array())
+    public function send($type, array $payload = array(), array $fallback = array())
     {
         if (!$this->isOpen()) {
             return false;
@@ -51,32 +52,33 @@ class IpcChannel
         );
         $encoded = json_encode($event, JSON_UNESCAPED_SLASHES);
 
-        if ($encoded === false) {
-            $encoded = json_encode(array(
-                'type' => 'encoding_error',
-                'timestamp' => $this->clock->iso8601(),
-                'pid' => getmypid(),
-                'payload' => array('original_type' => (string) $type),
-            ));
+        if ($encoded !== false && strlen($encoded) <= $this->maximumBytes) {
+            return $this->write($encoded . "\n");
         }
 
-        if (strlen($encoded) > $this->maximumBytes) {
-            $encoded = json_encode(array(
-                'type' => 'event_truncated',
-                'timestamp' => $this->clock->iso8601(),
-                'pid' => getmypid(),
-                'payload' => array(
-                    'original_type' => (string) $type,
-                    'original_bytes' => strlen($encoded),
-                ),
-            ));
+        if ($fallback) {
+            $event['payload'] = $fallback;
+            $minimal = json_encode($event, JSON_UNESCAPED_SLASHES);
+            if ($minimal !== false && strlen($minimal) <= $this->maximumBytes) {
+                return $this->write($minimal . "\n");
+            }
         }
 
-        return $this->write($encoded . "\n");
+        $event['type'] = $encoded === false ? 'encoding_error' : 'event_truncated';
+        $event['payload'] = array('original_type' => (string) $type);
+        if ($encoded !== false) {
+            $event['payload']['original_bytes'] = strlen($encoded);
+        }
+        $this->write(json_encode($event) . "\n");
+
+        return false;
     }
 
     private function write($message)
     {
+        if ($this->partialWrite) {
+            $message = "\n" . $message;
+        }
         $length = strlen($message);
         $offset = 0;
         $attempts = 0;
@@ -84,7 +86,7 @@ class IpcChannel
         while ($offset < $length && $attempts < 8) {
             $written = @fwrite($this->stream, substr($message, $offset));
             if ($written === false) {
-                return false;
+                break;
             }
             if ($written === 0) {
                 $attempts++;
@@ -92,6 +94,10 @@ class IpcChannel
                 continue;
             }
             $offset += $written;
+        }
+
+        if ($offset > 0) {
+            $this->partialWrite = $offset !== $length;
         }
 
         return $offset === $length;

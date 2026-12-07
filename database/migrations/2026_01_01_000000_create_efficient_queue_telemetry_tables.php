@@ -17,7 +17,6 @@ class CreateEfficientQueueTelemetryTables extends Migration
                 $table->integer('pid')->nullable();
                 $table->string('connection_name', 191)->nullable();
                 $table->text('queues')->nullable();
-                $table->text('pools')->nullable();
                 $table->integer('worker_count')->default(1);
                 $table->string('status', 32)->index();
                 $table->string('stop_reason', 191)->nullable();
@@ -40,9 +39,6 @@ class CreateEfficientQueueTelemetryTables extends Migration
                 $table->string('id', 64)->primary();
                 $table->string('master_id', 36)->index();
                 $table->integer('slot');
-                $table->string('pool_name', 191)->nullable()->index();
-                $table->string('connection_name', 191)->nullable();
-                $table->text('queues')->nullable();
                 $table->integer('generation')->default(1);
                 $table->integer('pid')->nullable()->index();
                 $table->string('state', 32)->index();
@@ -66,7 +62,6 @@ class CreateEfficientQueueTelemetryTables extends Migration
                 $table->string('job_name', 512);
                 $table->string('connection_name', 191)->nullable();
                 $table->string('queue', 191)->nullable()->index();
-                $table->string('pool_name', 191)->nullable()->index();
                 $table->integer('attempt')->default(0);
                 $table->string('status', 32)->index();
                 $table->bigInteger('duration_ms')->nullable();
@@ -99,7 +94,6 @@ class CreateEfficientQueueTelemetryTables extends Migration
                 $table->string('master_id', 36)->index();
                 $table->string('connection_name', 191)->nullable();
                 $table->string('queue', 191)->nullable()->index();
-                $table->string('pool_name', 191)->nullable()->index();
                 $table->bigInteger('depth')->nullable();
                 $table->boolean('approximate')->default(true);
                 $table->timestamp('sampled_at')->index();

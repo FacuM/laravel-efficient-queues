@@ -49,17 +49,20 @@ class AddPoolFieldsToEfficientQueueTelemetryTables extends Migration
 
         if (Schema::hasTable($prefix . 'job_runs')) {
             Schema::table($prefix . 'job_runs', function (Blueprint $table) {
+                $table->dropIndex(array('pool_name'));
                 $table->dropColumn('pool_name');
             });
         }
 
         if (Schema::hasTable($prefix . 'queue_depths')) {
             Schema::table($prefix . 'queue_depths', function (Blueprint $table) {
+                $table->dropIndex(array('pool_name'));
                 $table->dropColumn('pool_name');
             });
         }
         if (Schema::hasTable($prefix . 'workers')) {
             Schema::table($prefix . 'workers', function (Blueprint $table) {
+                $table->dropIndex(array('pool_name'));
                 $table->dropColumn(array('pool_name', 'connection_name', 'queues'));
             });
         }

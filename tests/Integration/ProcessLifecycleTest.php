@@ -2,6 +2,8 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Events\ChildBooting;
+use FacuM\EfficientQueues\Events\ObserverBooting;
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
 use FacuM\EfficientQueues\Tests\Fixtures\BlockingJob;
 use FacuM\EfficientQueues\Tests\Fixtures\DisconnectingQueueConnector;
@@ -70,6 +72,7 @@ class ProcessLifecycleTest extends TestCase
         @unlink($this->outputPath . '.php-oom.marker');
         @unlink($this->poolTopologyPath);
         @unlink($this->releasePath);
+        (new \Illuminate\Filesystem\Filesystem())->deleteDirectory($this->outputPath . '.cache');
     }
 
     public function testMaximumJobsIsGlobalAcrossConcurrentSlots()
@@ -84,6 +87,117 @@ class ProcessLifecycleTest extends TestCase
         $this->assertCount(2, $this->outputLines());
         $this->assertSame(2, $this->telemetry()->table('efficient_queue_job_runs')->count());
         $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testAnOversizedFailureStillCountsAsOneAttempt()
+    {
+        $this->app['config']->set('efficient-queues.process.event_max_bytes', 1024);
+        Bus::dispatch(new LifecycleJob('long-error', $this->outputPath));
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertSame(1, $this->app['db']->table('jobs')->count());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testStopWhenEmptyForAppliesWithoutTheImmediateStopFlag()
+    {
+        $startedAt = microtime(true);
+
+        $status = $this->runWorker(array('--stop-when-empty-for' => 2, '--max-time' => 5));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertGreaterThanOrEqual(2, microtime(true) - $startedAt);
+        $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testFirstQueueRestartOnAnEmptySharedCacheDrainsTheMaster()
+    {
+        $this->app['config']->set('cache.default', 'file');
+        $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 8)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            usleep(1200000);
+            $this->assertSame(0, Artisan::call('queue:restart'));
+            usleep(1200000);
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($pid, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('queue_restart', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+        }
+    }
+
+    public function testObserverThatIgnoresTermCannotBlockMasterShutdown()
+    {
+        $path = $this->outputPath;
+        $this->app['events']->listen(ObserverBooting::class, function () use ($path) {
+            pcntl_signal(SIGTERM, SIG_IGN);
+            file_put_contents($path, (string) getmypid());
+            while (true) {
+                usleep(100000);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 1)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputCount(1, 5));
+            $observer = (int) trim(file_get_contents($path));
+            $this->assertTrue($this->waitForExit($pid, $status, 6));
+            $this->assertTrue(pcntl_wifexited($status));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertFalse($this->processExists($observer));
+        } finally {
+            if (!empty($observer) && $this->processExists($observer)) {
+                posix_kill($observer, SIGKILL);
+            }
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+        }
+    }
+
+    public function testArtisanLeavesUnrelatedChildrenAndSignalHandlersWithTheCaller()
+    {
+        $handler = pcntl_signal_get_handler(SIGTERM);
+        $async = pcntl_async_signals();
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit(42);
+        }
+
+        $status = $this->runWorker(array('--stop-when-empty' => true));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame($pid, pcntl_waitpid($pid, $status));
+        $this->assertSame(42, pcntl_wexitstatus($status));
+        $this->assertSame($handler, pcntl_signal_get_handler(SIGTERM));
+        $this->assertSame($async, pcntl_async_signals());
     }
 
     public function testAReleasedJobIsRetriedInANewChild()
@@ -112,6 +226,20 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame(0, $status, Artisan::output());
         $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
         $this->assertSame(0, $this->app['db']->table('jobs')->count());
+    }
+
+    public function testSynchronousWorkDoesNotReplaceTheReservedJobOutcome()
+    {
+        Bus::dispatch(new LifecycleJob('nested-fail', $this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $runs = $this->telemetry()->table('efficient_queue_job_runs')->get();
+        $this->assertCount(1, $runs);
+        $this->assertSame(LifecycleJob::class, $runs[0]->job_name);
+        $this->assertSame('failed', $runs[0]->status);
+        $this->assertCount(2, $this->outputLines());
     }
 
     public function testAJobTimeoutIsReportedBeforeTheChildExits()
@@ -263,6 +391,46 @@ class ProcessLifecycleTest extends TestCase
 
         foreach ($children as $childPid) {
             $this->assertFileDoesNotExist('/proc/' . $childPid);
+        }
+    }
+
+    public function testAChildWhoseMasterDiesDuringBootDoesNotReserveAJob()
+    {
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        $output = $this->outputPath;
+        $release = $this->releasePath;
+        $this->app['events']->listen(ChildBooting::class, function () use ($output, $release) {
+            file_put_contents($output, 'booting|' . getmypid() . PHP_EOL);
+            $deadline = microtime(true) + 8;
+            while (!is_file($release) && microtime(true) < $deadline) {
+                usleep(10000);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 12)));
+        }
+
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('booting|', 5));
+            $child = (int) explode('|', $this->outputLines()[0])[1];
+            posix_kill($pid, SIGKILL);
+            pcntl_waitpid($pid, $status);
+            touch($release);
+            $this->assertTrue($this->waitForProcessesToDisappear(array($child), 5));
+            $this->assertCount(1, $this->outputLines());
+            $this->assertSame(1, $this->app['db']->table('jobs')->count());
+        } finally {
+            @touch($release);
+            if (!empty($child) && $this->processExists($child)) {
+                posix_kill($child, SIGKILL);
+            }
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
         }
     }
 
@@ -655,7 +823,9 @@ class ProcessLifecycleTest extends TestCase
         $layout = array('workers' => array(), 'observers' => array(), 'other' => array());
         $childrenPath = '/proc/' . $masterPid . '/task/' . $masterPid . '/children';
         $contents = @file_get_contents($childrenPath);
-        $children = $contents === false ? array() : preg_split('/\s+/', trim($contents), -1, PREG_SPLIT_NO_EMPTY);
+        $children = $contents === false
+            ? $this->childrenFromStatus($masterPid)
+            : preg_split('/\s+/', trim($contents), -1, PREG_SPLIT_NO_EMPTY);
 
         foreach ($children as $childPid) {
             $childPid = (int) $childPid;
@@ -674,6 +844,19 @@ class ProcessLifecycleTest extends TestCase
         sort($layout['observers']);
 
         return $layout;
+    }
+
+    private function childrenFromStatus($masterPid)
+    {
+        $children = array();
+        foreach (glob('/proc/[0-9]*/status') as $path) {
+            $status = (string) @file_get_contents($path);
+            if (preg_match('/^PPid:\s+' . (int) $masterPid . '$/m', $status)) {
+                $children[] = (int) basename(dirname($path));
+            }
+        }
+
+        return $children;
     }
 
     private function assertNoZombieChildren($masterPid)

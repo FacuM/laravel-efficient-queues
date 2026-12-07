@@ -2,9 +2,11 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Events\ZygoteSealed;
 use FacuM\EfficientQueues\Forking\ForkSafetyException;
 use FacuM\EfficientQueues\Forking\ForkSafetyGuard;
 use FacuM\EfficientQueues\Tests\TestCase;
+use Illuminate\Support\Facades\Artisan;
 
 class ForkSafetyGuardTest extends TestCase
 {
@@ -20,6 +22,24 @@ class ForkSafetyGuardTest extends TestCase
         } finally {
             fclose($pair[0]);
             fclose($pair[1]);
+        }
+    }
+
+    public function testArtisanRejectsSocketsOpenedByASealedListenerBeforeForking()
+    {
+        $pair = array();
+        $this->app['events']->listen(ZygoteSealed::class, function () use (&$pair) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        });
+
+        try {
+            $this->expectException(ForkSafetyException::class);
+            $this->expectExceptionMessage('Open sockets remain in the zygote');
+            Artisan::call('queue:cow-work', array('--max-time' => 1));
+        } finally {
+            foreach ($pair as $stream) {
+                fclose($stream);
+            }
         }
     }
 

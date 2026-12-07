@@ -114,7 +114,7 @@ Read-heavy medium/long jobs benefit most. Keep separate pools for tiny fork-boun
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
 | `--once` | One slot; exits after one attempt or empty check. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
-| `--stop-when-empty-for` | Native where available; master-emulated otherwise. |
+| `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
 | `--max-jobs`, `--max-time` | Global across the master. |
 | `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. |

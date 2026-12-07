@@ -31,6 +31,9 @@ class WorkerOptionsFactoryTest extends TestCase
         $this->assertSame(7, $workerOptions->maxTries);
         $this->assertTrue($workerOptions->force);
         $this->assertTrue($workerOptions->stopWhenEmpty);
-        $this->assertSame(0, $workerOptions->maxJobs);
+        $this->assertSame(1, $workerOptions->maxJobs);
+        if (property_exists($workerOptions, 'stopWhenEmptyFor')) {
+            $this->assertSame(0, $workerOptions->stopWhenEmptyFor);
+        }
     }
 }
