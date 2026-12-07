@@ -80,11 +80,13 @@ Set the process manager to one master per static pool and give that master the d
 
 Keep the previous deployment and Composer lockfile, and back up the telemetry database before changing its schema. Apply pending migrations on the same telemetry connection using the migration path above for a dedicated database. Follow the [deployment sequence](OPERATIONS.md#deploys), then verify the replacement master and a successful attempt before increasing capacity.
 
-An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep the schema when rolling back only the package to 0.2.
+An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep the schema when rolling back only the package to 0.2, or when any running observer still writes pool fields.
 
 ### Rehearse a SQLite schema rollback
 
-A schema rollback to the 0.1 shape removes pool metadata. The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup, with its workers stopped. Use the corrected migration from the newer package build, which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
+A schema rollback to the 0.1 shape removes the saved pool assignments, worker connection and queue metadata, and master topology. Reapplying the migration restores the columns with empty values. Keep a backup if you need the old values. Stop every master and observer writing to the database before the schema downgrade. Resume writers only with a build that supports the downgraded schema, or after restoring the schema they expect.
+
+The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup. Use the corrected migration from the newer package build, which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
 
 If you use published copies, compare the file in the directory your deployment actually migrates. This example uses the dedicated telemetry path from above:
 
@@ -112,7 +114,7 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 | Native option | COW behavior |
 | --- | --- |
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
-| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance or a paused queue prevents the check. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
+| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check. It reports `once_skipped` when maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
@@ -123,3 +125,5 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 | `--json` | New newline-delimited events. |
 
 Deprecated `--daemon` is accepted and has no additional effect.
+
+With a custom Laravel pop callback, use the supplied pop function or resolve the target queue through Laravel's queue manager inside the callback. A callback that returns without reading the target queue cannot confirm that it is empty. Reads through a connection acquired elsewhere may be invisible to the worker's empty check.
