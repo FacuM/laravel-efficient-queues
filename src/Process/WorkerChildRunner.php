@@ -97,8 +97,7 @@ class WorkerChildRunner
             }
 
             $workerOptions = $this->optionsFactory->make($commandOptions);
-            if (!$commandOptions->bool('once') && ($commandOptions->bool('stop_when_empty') ||
-                class_exists('Illuminate\\Queue\\WorkerStopReason'))) {
+            if ($commandOptions->bool('stop_when_empty') && !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
                 $state['restart_marker'] = QueueRestartMarker::read($this->application);
             }
             if ($commandOptions->bool('once')) {
@@ -237,9 +236,6 @@ class WorkerChildRunner
                 if (isset($event->reason->name)) {
                     $reason = $event->reason->name;
                     $state['stopped_for_empty'] = in_array($reason, array('QueueEmpty', 'QueueEmptyFor'), true);
-                    if ($reason === 'ReceivedRestartSignal') {
-                        $this->reportChangedRestartMarker($channel, $state['restart_marker']);
-                    }
                 } elseif (isset($event->status) && (int) $event->status !== 0) {
                     $state['stopped_for_empty'] = false;
                 }
@@ -378,7 +374,7 @@ class WorkerChildRunner
             return;
         }
 
-        if ($this->reportChangedRestartMarker($channel, $state['restart_marker'])) {
+        if ($this->restartMarkerChanged($state['restart_marker'])) {
             $state['stopped_for_empty'] = false;
             return;
         }
@@ -395,20 +391,13 @@ class WorkerChildRunner
         ));
     }
 
-    private function reportChangedRestartMarker(IpcChannel $channel, $baseline)
+    private function restartMarkerChanged($baseline)
     {
         if ($baseline === null) {
             return false;
         }
         $current = QueueRestartMarker::read($this->application);
-        if ($current === null || $current['value'] === $baseline['value']) {
-            return false;
-        }
-        if ($current['value'] !== null) {
-            $channel->send('restart_requested', array('current' => $current['value']));
-        }
-
-        return true;
+        return $current !== null && $current['value'] !== $baseline['value'];
     }
 
     private function finishPendingException(IpcChannel $channel, array &$state)

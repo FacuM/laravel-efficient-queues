@@ -19,6 +19,8 @@ use FacuM\EfficientQueues\Support\Identifiers;
 
 class CowMaster
 {
+    private const RESTART_BASELINE_WAIT_SECONDS = 1;
+
     private $application;
     private $requirements;
     private $preloader;
@@ -33,6 +35,7 @@ class CowMaster
     private $observer;
     private $observerRestartAt = 0;
     private $restartBaseline;
+    private $restartBaselineDeadline;
     private $hasRestartBaseline = false;
     private $shutdownRequested = false;
     private $shutdownReason = null;
@@ -97,6 +100,7 @@ class CowMaster
         $masterPid = getmypid();
         $this->installSignalHandlers();
         try {
+            $this->restartBaselineDeadline = microtime(true) + self::RESTART_BASELINE_WAIT_SECONDS;
             $this->spawnObserver();
             $this->emitMasterStarted();
 
@@ -132,6 +136,18 @@ class CowMaster
         if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->paused ||
             $this->pauseSignal === SIGUSR2) {
             return;
+        }
+
+        if ($this->restartBaselineDeadline !== null) {
+            if (!$this->hasRestartBaseline && microtime(true) < $this->restartBaselineDeadline) {
+                return;
+            }
+            $this->restartBaselineDeadline = null;
+            if (!$this->hasRestartBaseline) {
+                $this->report('warning', array(
+                    'message' => 'Queue restart baseline unavailable at startup. Slots will start. Use SIGTERM to drain this master if needed.',
+                ));
+            }
         }
 
         if ($this->dynamicPools) {
@@ -372,8 +388,6 @@ class CowMaster
                     $this->jobsFinished++;
                 }
                 $reports[] = array($event['type'], $event['payload']);
-            } elseif ($event['type'] === 'restart_requested') {
-                $this->handleRestartRequest($event['payload']);
             } elseif ($event['type'] === 'worker_empty') {
                 $slot['empty_probe_at'] = isset($event['payload']['probe_started_at'])
                     ? (float) $event['payload']['probe_started_at']
@@ -411,11 +425,11 @@ class CowMaster
                 if (!$this->hasRestartBaseline) {
                     $this->restartBaseline = $value;
                     $this->hasRestartBaseline = true;
-                } elseif ($value !== null && $value != $this->restartBaseline) {
-                    $this->requestShutdown('queue_restart');
+                } else {
+                    $this->handleRestartMarker($value);
                 }
             } elseif ($event['type'] === 'restart_requested') {
-                $this->handleRestartRequest($payload);
+                $this->handleRestartMarker($payload['current'] ?? null);
             } elseif ($event['type'] === 'observer_error') {
                 $this->report('warning', $payload);
             } elseif ($event['type'] === 'pool_topology' && $this->dynamicPools) {
@@ -424,10 +438,9 @@ class CowMaster
         }
     }
 
-    private function handleRestartRequest(array $payload)
+    private function handleRestartMarker($marker)
     {
-        $marker = $payload['current'] ?? null;
-        if (is_int($marker) && $marker >= 0 && $marker !== $this->restartBaseline) {
+        if ($this->hasRestartBaseline && is_int($marker) && $marker >= 0 && $marker !== $this->restartBaseline) {
             $this->requestShutdown('queue_restart');
         }
     }

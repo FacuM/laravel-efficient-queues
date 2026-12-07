@@ -196,10 +196,12 @@ class CompatibilitySmokeTest extends TestCase
                 unlink($probePath . '.clear');
             }
 
+            // The array store changes in the worker only. Its native restart recycles the slot.
             touch($probePath . '.restart');
-            $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty));
+            $this->assertSame(0, $kernel->call('queue:cow-work', $forcedEmpty + array('--rest' => 1)));
             $output = $kernel->output();
-            $this->assertNotFalse(strpos($output, '"reason":"queue_restart"'), $output);
+            $this->assertGreaterThanOrEqual(2, substr_count($output, '"type":"worker_spawned"'), $output);
+            $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
         } finally {
             $kernel->call('up');
             @unlink($probePath);
