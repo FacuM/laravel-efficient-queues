@@ -248,9 +248,20 @@ class ProcessLifecycleTest extends TestCase
         });
         $paused = false;
         $resumed = false;
+        $transitions = array();
+        $readMask = static function () {
+            pcntl_sigprocmask(SIG_BLOCK, array(SIGUSR2), $mask);
+            pcntl_sigprocmask(SIG_SETMASK, $mask);
+
+            return $mask;
+        };
+        $initialMask = $readMask();
         $status = $this->app->make(CowMaster::class)->run($this->masterOptions(array(
             'stop_when_empty' => true,
-        )), function ($type) use (&$paused, &$resumed, $marker, $masterPid) {
+        )), function ($type) use (&$paused, &$resumed, &$transitions, $marker, $masterPid, $readMask) {
+            if ($type === 'master_paused' || $type === 'master_resumed') {
+                $transitions[$type] = $readMask();
+            }
             if ($type === 'master_paused') {
                 $paused = true;
                 touch($marker);
@@ -263,6 +274,7 @@ class ProcessLifecycleTest extends TestCase
 
         $this->assertSame(0, $status);
         $this->assertTrue($resumed);
+        $this->assertSame(array('master_paused' => $initialMask, 'master_resumed' => $initialMask), $transitions);
         $this->assertCount(1, $this->outputLines());
         $this->assertSame(0, $this->app['db']->table('jobs')->count());
         $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));

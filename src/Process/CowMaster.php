@@ -128,7 +128,8 @@ class CowMaster
 
     private function ensureSlots()
     {
-        if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->paused) {
+        if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->paused ||
+            $this->pauseSignal === SIGUSR2) {
             return;
         }
 
@@ -902,16 +903,22 @@ class CowMaster
         if ($this->shutdownSignal !== null) {
             $this->requestShutdown($this->shutdownSignal);
         }
-        $signal = $this->pauseSignal;
-        if ($signal !== null) {
-            $this->pauseSignal = null;
-            $this->paused = $signal === SIGUSR2;
-            $this->emptySlots = array();
-            $this->emptySince = null;
-            $this->acceptEmptyProbesAfter = microtime(true);
-            $this->signalWorkers($signal);
-            $this->report($this->paused ? 'master_paused' : 'master_resumed', array());
+        if ($this->pauseSignal === null) {
+            return;
         }
+
+        $mask = array();
+        pcntl_sigprocmask(SIG_BLOCK, array(SIGUSR2, SIGCONT), $mask);
+        $signal = $this->pauseSignal;
+        $this->pauseSignal = null;
+        pcntl_sigprocmask(SIG_SETMASK, $mask);
+
+        $this->paused = $signal === SIGUSR2;
+        $this->emptySlots = array();
+        $this->emptySince = null;
+        $this->acceptEmptyProbesAfter = microtime(true);
+        $this->signalWorkers($signal);
+        $this->report($this->paused ? 'master_paused' : 'master_resumed', array());
     }
 
     private function restoreSignalHandlers()

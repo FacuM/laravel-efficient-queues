@@ -5,7 +5,9 @@ namespace FacuM\EfficientQueues\Tests\Compatibility;
 use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
 use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\EfficientQueuesServiceProvider;
+use FacuM\EfficientQueues\Events\ChildFinished;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Support\Facades\Queue;
 use Orchestra\Testbench\TestCase;
 use RuntimeException;
 
@@ -102,6 +104,9 @@ class CompatibilitySmokeTest extends TestCase
     public function testMaintenanceBlocksEmptyProbesUnlessForced()
     {
         $probePath = tempnam(sys_get_temp_dir(), 'efficient-queues-compat-probe-');
+        $this->app['events']->listen(ChildFinished::class, function () use ($probePath) {
+            file_put_contents($probePath . '.finished', "finished\n", FILE_APPEND | LOCK_EX);
+        });
         $this->app['queue']->addConnector('empty-probe', function () use ($probePath) {
             return new class($probePath) extends CompatibilityDisconnectingQueueConnector {
                 private $path;
@@ -148,8 +153,11 @@ class CompatibilitySmokeTest extends TestCase
         try {
             $kernel->call('down');
             $this->assertSame(0, $kernel->call('queue:cow-work', $options + array('--once' => true)));
-            $this->assertNotFalse(strpos($kernel->output(), '"reason":"once_skipped"'), $kernel->output());
+            $output = $kernel->output();
+            $this->assertNotFalse(strpos($output, '"reason":"once_skipped"'), $output);
+            $this->assertFalse(strpos($output, '"type":"job_started"'), $output);
             $this->assertSame('', file_get_contents($probePath));
+            $this->assertSame("finished\n", file_get_contents($probePath . '.finished'));
             foreach (array('--stop-when-empty' => true, '--stop-when-empty-for' => 1) as $flag => $value) {
                 file_put_contents($probePath, '');
                 $arguments = $options + array($flag => $value);
@@ -182,6 +190,7 @@ class CompatibilitySmokeTest extends TestCase
             $kernel->call('up');
             @unlink($probePath);
             @unlink($probePath . '.restart');
+            @unlink($probePath . '.finished');
         }
     }
 
@@ -207,9 +216,21 @@ class CompatibilitySmokeTest extends TestCase
         });
         $this->app['queue']->connection('compat')->push(new CompatibilitySlowJob($jobPath));
         $veto = true;
-        $this->app['events']->listen('Illuminate\\Queue\\Events\\Looping', function () use (&$veto) {
+        $stopBeforePop = false;
+        $this->app['events']->listen('Illuminate\\Queue\\Events\\Looping', function () use (&$veto, &$stopBeforePop, $jobPath) {
             if ($veto) {
                 return false;
+            }
+            if ($stopBeforePop) {
+                posix_kill(posix_getppid(), SIGTERM);
+                $worker = $this->app['queue.worker'];
+                $deadline = microtime(true) + 3;
+                while (!$worker->shouldQuit && microtime(true) < $deadline) {
+                    usleep(10000);
+                }
+                if ($worker->shouldQuit) {
+                    file_put_contents($jobPath . '.term', 'handled');
+                }
             }
         });
         $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
@@ -227,13 +248,66 @@ class CompatibilitySmokeTest extends TestCase
             $this->assertSame('', file_get_contents($jobPath));
 
             $veto = false;
-            $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--timeout' => 15)));
+            $native = (new WorkerOptionsFactory())->make(new CommandOptions(array()));
+            if (!property_exists($native, 'stopWhenEmpty')) {
+                $stopBeforePop = true;
+                $this->assertSame(0, $kernel->call('queue:cow-work', array_merge($args, array('--max-time' => 5))));
+                $this->assertSame('handled', file_get_contents($jobPath . '.term'));
+                $this->assertNotFalse(strpos($kernel->output(), '"reason":"sigterm"'), $kernel->output());
+                $database = $this->app['db']->connection('compat');
+                $this->assertNull($database->table('jobs')->value('reserved_at'));
+                $this->assertSame(0, (int) $database->table('jobs')->value('attempts'));
+                $this->assertSame('', file_get_contents($jobPath));
+                $stopBeforePop = false;
+            }
+
+            $this->assertSame(0, $kernel->call('queue:cow-work', array_merge($args, array(
+                '--max-time' => 10, '--timeout' => 15,
+            ))));
             $this->assertSame('started', file_get_contents($jobPath));
-            $this->assertNotFalse(strpos($kernel->output(), '"exit_signal":' . SIGKILL), $kernel->output());
+            $output = $kernel->output();
+            $this->assertNotFalse(strpos($output, '"exit_signal":' . SIGKILL), $output);
+            $this->assertNotFalse(strpos($output, '"reason":"max_jobs"'), $output);
         } finally {
             $this->app['db']->purge('compat');
             @unlink($dbPath);
             @unlink($jobPath);
+            @unlink($jobPath . '.term');
+        }
+    }
+
+    public function testCustomPopMustReadTheQueueBeforeItCanConfirmEmpty()
+    {
+        $worker = $this->app['queue.worker'];
+        if (!method_exists($worker, 'popUsing')) {
+            $this->markTestSkipped('The installed Laravel Worker has no custom pop callbacks.');
+        }
+        $name = 'compatibility-probe';
+        $worker->setName($name);
+        $this->app['config']->set('queue.connections.sync.queue', 'default');
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $args = array(
+            'connection' => 'sync', '--queue' => 'default', '--sleep' => 0, '--max-time' => 2,
+            '--json' => true, '--no-interaction' => true,
+        );
+        try {
+            foreach (array(
+                'direct' => function () { return Queue::connection('sync')->pop('default'); },
+                'default' => function () { return app('queue')->connection('sync')->pop(); },
+                'supplied' => function ($pop, $queue) { return $pop($queue); },
+                'skipped' => function () { return null; },
+            ) as $mode => $pop) {
+                $worker::popUsing($name, $pop);
+                $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--once' => true)));
+                $once = $mode === 'skipped' ? 'once_skipped' : 'once_completed';
+                $this->assertNotFalse(strpos($kernel->output(), '"reason":"' . $once . '"'), $kernel->output());
+                $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true)));
+                $stop = $mode === 'skipped' ? 'max_time' : 'queue_empty';
+                $this->assertNotFalse(strpos($kernel->output(), '"reason":"' . $stop . '"'), $kernel->output());
+            }
+        } finally {
+            $worker::popUsing($name, null);
+            $worker->setName(null);
         }
     }
 
