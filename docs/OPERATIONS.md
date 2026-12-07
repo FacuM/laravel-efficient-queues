@@ -7,7 +7,7 @@ Run one externally supervised master per pool:
 ```ini
 [program:efficient-queues-critical]
 process_name=%(program_name)s
-command=php /var/www/html/artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3
+command=php /var/www/html/artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3 --json
 directory=/var/www/html
 autostart=true
 autorestart=true
@@ -37,7 +37,7 @@ Type=simple
 User=www-data
 Group=www-data
 WorkingDirectory=/var/www/html
-ExecStart=/usr/bin/php artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3
+ExecStart=/usr/bin/php artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3 --json
 ExecReload=/usr/bin/php artisan queue:restart
 Restart=always
 RestartSec=2
@@ -68,6 +68,7 @@ command:
   - --sleep=1
   - --timeout=90
   - --tries=3
+  - --json
 ```
 
 Set `terminationGracePeriodSeconds` above package shutdown grace and expected job duration.
@@ -88,9 +89,18 @@ Connection classification comes from the installed Laravel worker. Test the exac
 
 ## Deploys
 
-After staging the new code, apply backward-compatible migrations. Ask running masters to drain with `queue:restart` or `SIGTERM`. Start the new master after the old one exits and check the package version in its startup event.
+Stage the new release in its own directory and apply backward-compatible migrations. Use one of these sequences for each supervised master:
 
-`queue:restart` needs a cache visible to the observer. The `array` cache cannot coordinate an external command; use shared Redis/database/Memcached in production.
+- **Automatic restart from a release symlink.** Check that every fresh launch resolves the active release through the symlink, including the working directory and the Artisan path. Switch the symlink to the staged release first. Then ask the old master to drain with `php artisan queue:restart` or send `SIGTERM` to that master. Let the process manager start its replacement after it exits.
+- **Explicit stop and start.** Use the process manager's stop operation so the master drains and stays stopped. Wait for it to exit, activate the staged release or update the service's pinned paths, and start the service through the process manager.
+
+`queue:restart` needs a cache visible to the observer, with the same store and prefix as the old master. It can signal every worker sharing that restart marker. For a single master, address its PID or stop its service. The `array` cache cannot coordinate an external command.
+
+### Verify the replacement
+
+With `--json`, find the replacement's `master_started` event in the process manager's logs. Match `payload.pid` to its current master PID and check `payload.started_at` and `payload.package_version`. The same master can report startup again after an observer restart, so also look for a new PID or master ID after the deployment.
+
+Text startup logs show a shortened master ID and slot count. They omit the package version. `composer show facum/laravel-efficient-queues` reports what is installed in the directory where you run it. If both releases report the same runtime version, verify the actual launch path as well. For the services above, `readlink -f /proc/<pid>/cwd` on Linux should resolve to the staged release directory once the replacement is running.
 
 ## Signals
 

@@ -78,7 +78,15 @@ Buffered log handlers can duplicate records or inherit transports. Prefer unbuff
 
 ## Preload immutable data
 
-Use a preloader for data that many jobs read and can safely share. This example warms an application routing table:
+Use a preloader for data that many jobs read and can safely share. Bind the application's routing table as a singleton in a service provider's `register()` method:
+
+```php
+$this->app->singleton(RoutingTable::class, function () {
+    return new RoutingTable();
+});
+```
+
+Warm that binding before the fork. Jobs should resolve or inject the same `RoutingTable` class to reuse the warmed instance inherited by the child.
 
 ```php
 class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloader
@@ -90,7 +98,7 @@ class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloade
 }
 ```
 
-Register the class under `preload.preloaders` in `config/efficient-queues.php`. Keep the routing table's initialization free of external connections.
+Register the preloader class under `preload.preloaders` in `config/efficient-queues.php`. The constructor and `warm()` should use local data, such as an in-memory configuration array. Leave database, cache, or HTTP connections to the child.
 
 ## Preloader checklist
 
