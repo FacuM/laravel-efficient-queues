@@ -94,7 +94,11 @@ FAULT_SCENARIOS=official-network,official-redis-crash ./tests/faults/run.sh
 FAULT_SCENARIOS=cow-kernel-oom,official-kernel-oom ./tests/faults/run.sh
 ```
 
-Supported selectors are `cow-runtime`, `official-external-kill`, `official-sigkill`, `official-php-oom`, `official-network`, `official-redis-crash`, `cow-kernel-oom`, and `official-kernel-oom`.
+Supported selectors are `cow-runtime`, `official-external-kill`, `official-sigkill`, `official-php-oom`, `official-network`, `official-redis-crash`, `cow-supervised-loss`, `cow-kernel-oom`, and `official-kernel-oom`.
+
+The two kernel OOM scenarios require rootful Docker with the systemd cgroup v2 driver and root or passwordless sudo on the test host. They stop before allocating memory if that isolation cannot be set up. Each test moves only the allocating worker into a dedicated, limited cgroup before allowing the allocation. The master or native launcher and the other workers remain in the original container cgroup. The test fails if the original cgroup reaches OOM or loses another process. The harness saves the allocator's host and container PIDs, both cgroups' counters, and the kernel journal when available.
+
+The separate `cow-supervised-loss` scenario kills the master with `SIGKILL` while it has a reserved job. It checks that Docker's restart policy starts a new master, the original container processes disappear, the reserved job gets one retry, and the replacement processes a sentinel. This scenario does not induce an OOM. The historical results below used the earlier shared-cgroup fixture.
 
 Each run recreates its Compose network and Redis volume, clears previous local artifacts, builds the fixture, and tears the containers down on success, failure, interrupt, or termination. Raw local evidence is written to `tests/faults/results/` and ignored by Git except for `.gitkeep`.
 
@@ -263,6 +267,14 @@ Both implementations kept unrelated work consistent and retried the killed job e
 
 The kernel chooses an OOM victim; process-local survival is not guaranteed if `memory.oom.group=1`, a platform policy kills the whole cgroup, or the master is selected instead. This run explicitly observed `oom_group_kill 0` and one allocating-child kill. Production deployments should put independent pools in suitable cgroups and externally supervise the master.
 
+GitHub Actions on `7d05e7b` also observed multiple victims at the same 512 MiB limit, with `memory.oom.group=0` and `oom_group_kill=0`:
+
+- The [first PR run](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966367536/job/147141095100) recorded four OOM victims and lost the COW master. The snapshot no longer showed the master, observer, or slots.
+- The [push run](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966358260/job/147141064626) passed the COW scenario. The native Laravel scenario recorded two OOM victims and had one worker left.
+- The [PR rerun](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966367536/job/147142685901) passed both scenarios with one OOM victim each.
+
+The counters and process snapshots do not identify the victim order or explain the extra kills. Use an external supervisor so the master can restart after a loss.
+
 ### 8. Master death, graceful shutdown, and PID 1
 
 `ProcessLifecycleTest::testSigkillOfTheMasterDoesNotLeaveOrphanedWorkersOrObserver` performs a real Linux fork test:
@@ -315,7 +327,7 @@ Laravel 5.5.50 / PHP 7.1.33: OK (2 tests, 14 assertions)
 Laravel 8.83.29 / PHP 7.4:   OK (2 tests, 14 assertions)
 ```
 
-The GitHub Actions matrix runs the same compatibility test for every Laravel line from 5.5 through 13. Production source is also parsed explicitly as PHP 7.1 syntax.
+The recorded smoke tests ran on Laravel 5.5, 5.8, 6, 7, 8, 12 and 13. Composer advisories blocked dependency resolution for Laravel 9–11 before their smoke tests could start. Source syntax is also checked against PHP 7.1. See [Compatibility](COMPATIBILITY.md) for the test matrix.
 
 ## Operational conclusions
 

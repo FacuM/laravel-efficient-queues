@@ -1,43 +1,45 @@
 # Compatibility
 
-Production source uses PHP 7.1 syntax and reflects the installed `Illuminate\Queue\WorkerOptions` constructor instead of hard-coding positional version branches.
+## Which Laravel version should I use?
 
-| Laravel | Testbench | Minimum CI PHP | Validation |
-| --- | --- | ---: | --- |
-| 5.5 | 3.5 | 7.1 | Provider/commands/options smoke tested on real PHP 7.1. |
-| 5.8 | 3.8 | 7.2 | CI matrix. |
-| 6 | 4 | 7.2 | CI matrix. |
-| 7 | 5 | 7.2 | CI matrix. |
-| 8 | 6 | 7.3 | Smoke tested on PHP 7.4; CI starts at 7.3. |
-| 9 | 7 | 8.0 | CI matrix. |
-| 10 | 8 | 8.1 | CI matrix. |
-| 11 | 9 | 8.2 | CI matrix. |
-| 12 | 10 | 8.2 | Real Redis COW benchmark execution. |
-| 13 | 11 | 8.3 | Full current unit/integration suite. |
+| Status | Laravel | PHP used by the compatibility job | Evidence |
+| --- | --- | --- | --- |
+| Active support | 12.x | 8.2 | Testbench smoke tests pass. The Redis fault suite also runs Laravel 12 on PHP 8.4. |
+| Active support | 13.x | 8.3 | Testbench smoke tests pass. The full package suite also runs Laravel 13 on PHP 8.4. |
+| Historical coverage | 5.5 | 7.1 | Smoke tests pass. |
+| Historical coverage | 5.8 | 7.2 | Smoke tests pass. |
+| Historical coverage | 6 | 7.2 | Smoke tests pass. |
+| Historical coverage | 7 | 7.2 | Smoke tests pass. |
+| Historical coverage | 8 | 7.3 | Smoke tests pass. |
+| Historical, currently unverified | 9 | 8.0 | Composer blocked dependency resolution. |
+| Historical, currently unverified | 10 | 8.1 | Composer blocked dependency resolution. |
+| Historical, currently unverified | 11 | 8.2 | Composer blocked dependency resolution. |
 
-The application must also meet its selected Laravel version's PHP requirement.
+Historical coverage applies to Laravel releases past upstream security support. The blocked smoke tests did not run. The table records [CI run 47909390687](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47909390687) for commit `eb4e112adc9bde82f692eca4c93b49555de7e687`. The package suite and the Redis, process, and cgroup fault suite also passed in that run. The smoke tests boot the service provider, check command registration and worker options, and use real forks to check backoff after a lost connection. See [Laravel's support policy](https://laravel.com/docs/13.x/releases#support-policy) and the [historical support dates](https://laravel.com/docs/10.x/releases#support-policy).
 
-## Smoke-test proof
+The [Composer constraints](../composer.json) still admit the older Illuminate components. The package source parses on PHP 7.1. For a new deployment, use a patched Laravel 12 or 13 release and choose PHP according to that framework version's requirements.
 
-Each clean temporary Composer project installs this path, resolves the requested Testbench/Laravel and PHPUnit, boots the provider, confirms commands, constructs native `WorkerOptions`, and verifies mapped memory/timeout/retry values. Endpoint runs complement a PHP 7.1 parser test over every production source file.
+### Why Laravel 9–11 are unverified
 
-## Option and event drift
+Composer's security policy excludes the available full-framework versions, including Laravel 9.52.24, 10.50.5, and 11.57.2. The [dependency failure in CI](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47909390687) happens before Artisan starts. For example, [GHSA-c25c-x5r7-2v5m](https://github.com/advisories/GHSA-c25c-x5r7-2v5m) has upstream fixes in Laravel 12 and 13.
 
-Laravel has reordered and renamed worker options. `WorkerOptionsFactory` matches constructor parameter names and uses native defaults for unknown optional parameters. Per-child max jobs/time are zero because the master enforces them globally.
+Keep Composer's checks enabled. Upgrade the application to a maintained Laravel release, or evaluate a maintained backport for your exact stack and verify its provenance, dependency audit, and queue behavior in staging. Isolated Illuminate 10 and 11 components passed a worker-options check, which covers only that piece of the runtime.
 
-Core Laravel 5.5 job events are direct dependencies. `JobTimedOut` is registered only when present; older versions fall back to alarm/exit classification.
+## Runtime and platforms
 
-## Platforms
+The worker needs PHP CLI, `pcntl`, `posix`, JSON support, and Unix socket pairs. Linux with `/proc` is the deployment target. Mount `/proc` for inherited-socket auditing and PSS/USS measurement. Without it, memory sampling falls back and socket auditing is unavailable. macOS and BSD are experimental and outside CI. Windows is unsupported.
 
-| Platform | Execution | Memory | Socket audit | Status |
-| --- | --- | --- | --- | --- |
-| Linux with `/proc` | Yes | PSS/USS | Yes | Primary target. |
-| Linux without `/proc` | Yes | RSS fallback | No | Warning; explicit sanitizers required. |
-| macOS/BSD | Experimental | Platform fallback | No Linux audit | Not in CI. |
-| Windows | No | No | No | Rejected. |
+## Worker options
 
-## Drivers
+The package uses the installed Laravel worker and maps supported options onto its `WorkerOptions` constructor. The master enforces `--max-jobs` and `--max-time` across slots. A child handles one attempt. See [command mapping](INSTALLATION.md#command-mapping) for queue arguments, shutdown options, and differences in dynamic mode.
 
-The package resolves Laravel's connector after fork rather than implementing protocols. Validated here: database execution with real forks and Redis/Predis execution in the benchmark. SQS, Beanstalkd, and third-party MongoDB connectors are expected through Laravel interfaces but not continuously integration-tested in `v0.1.0`.
+## Queue and telemetry backends
 
-SQLite lacks production-grade concurrent claim locking and can duplicate observations under parallel database workers. Use it for serial functional tests; use MySQL/PostgreSQL or Redis for concurrency validation.
+| Backend | Validation and deployment notes |
+| --- | --- |
+| Redis with Predis | Real queue execution, retries, disconnect and recovery in the [Redis fault suite](TESTING.md#fault-injection-matrix). |
+| Laravel database queue | Real-fork functional tests use SQLite. Test concurrent claims on your actual MySQL or PostgreSQL configuration before rollout. |
+| SQS or Beanstalkd | Use the Laravel connector or your application's connector. Run a connector canary and verify timeouts, visibility, and acknowledgements. These services are outside the continuous fault suite. |
+| Third-party MongoDB queue or telemetry | Verify the specific Laravel connector in staging. Initialize the client after the fork. MongoDB telemetry requires equivalent collections and indexes. |
+
+The [installation guide](INSTALLATION.md) covers the seal check and canary. The [dashboard guide](DASHBOARD.md) covers storage and access.

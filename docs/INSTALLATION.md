@@ -1,125 +1,157 @@
-# Installation and Migration
+# Installation and migration
 
-## 1. Confirm the runtime
+## Check the worker runtime
 
-Run checks in the same CLI image or host as the worker:
+Choose a patched Laravel 12 or 13 release and a compatible PHP version. See [Compatibility](COMPATIBILITY.md) for the tested combinations. Run these checks in the CLI image or on the host that will run the master:
 
 ```bash
-php -r 'foreach (["pcntl_fork", "pcntl_waitpid", "pcntl_async_signals", "posix_kill", "stream_socket_pair"] as $function) { printf("%-24s %s\n", $function, function_exists($function) ? "yes" : "NO"); }'
-test -r /proc/self/smaps_rollup && echo "Precise PSS available"
+php -r '
+$required = [
+    "pcntl_fork", "pcntl_waitpid", "pcntl_get_last_error",
+    "pcntl_wifexited", "pcntl_wexitstatus", "pcntl_wifsignaled", "pcntl_wtermsig",
+    "pcntl_signal", "pcntl_signal_get_handler", "pcntl_sigprocmask",
+    "pcntl_async_signals", "pcntl_alarm",
+    "posix_getpid", "posix_getppid", "posix_kill", "stream_socket_pair",
+];
+$missing = array_filter($required, function ($name) { return !function_exists($name); });
+foreach ($missing as $name) {
+    fwrite(STDERR, "Missing PHP function: " . $name . PHP_EOL);
+}
+exit(empty($missing) ? 0 : 1);' && {
+    if test -r /proc/self/smaps_rollup; then
+        echo "Precise PSS available"
+    fi
+}
 ```
 
-The command needs CLI PHP. Alpine and Debian images often require explicitly enabling `pcntl`.
+On images that omit PCNTL, enable it before starting workers. Use Linux with `/proc` for the socket audit.
 
-## 2. Install and publish
+## Install the tagged package
+
+GitHub VCS is the distribution channel. The latest existing tag is `v0.2.0`.
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:^0.2
+composer require facum/laravel-efficient-queues:0.2.0
 php artisan vendor:publish --tag=efficient-queues-config
-php artisan vendor:publish --tag=efficient-queues-migrations
 ```
 
-The repository declaration is required while releases are published on GitHub and the package is not listed on Packagist.
+Laravel package discovery registers the provider. If discovery is disabled, register `FacuM\EfficientQueues\EfficientQueuesServiceProvider::class` in your application.
 
-Without package discovery, register `FacuM\EfficientQueues\EfficientQueuesServiceProvider::class`.
+## Migrate telemetry storage
 
-## 3. Choose telemetry storage
+When telemetry uses the default database, Laravel discovers the package migrations and runs them with `php artisan migrate`.
 
-Telemetry defaults to Laravel's default database. A dedicated connection is preferable for a busy database-backed queue so observer writes do not contend with claims:
-
-```php
-'telemetry' => array(
-    'enabled' => true,
-    'driver' => 'auto',
-    'connection' => env('EFFICIENT_QUEUES_TELEMETRY_CONNECTION', 'telemetry'),
-),
-```
+For a dedicated SQL database, define a Laravel connection named `telemetry`, set `telemetry.connection` to `telemetry`, and set `telemetry.load_migrations` to `false` so the default application migration run skips the vendor migrations. Run this command from the application root:
 
 ```bash
-php artisan migrate --database=telemetry
+php artisan migrate --database=telemetry \
+    --path=vendor/facum/laravel-efficient-queues/database/migrations
 ```
 
-The migration reads `telemetry.table_prefix` at migration time. For MongoDB telemetry, configure a Laravel MongoDB connection and equivalent collections/indexes through that connector. Never resolve its client before the seal.
+The path limits the run to package migrations. Add `--force` for a non-interactive production deployment after reviewing the target and the pending migrations. If you maintain published copies from `php artisan vendor:publish --tag=efficient-queues-migrations`, keep them in a dedicated directory such as `database/migrations/telemetry` for a separate database and use that directory as the path. Preserve their filenames and review local changes before replacing a copy.
 
-## 4. Authorize the dashboard
+Keep `telemetry.table_prefix` consistent across migration and runtime. For MongoDB telemetry, create equivalent collections and indexes through the connector and initialize the client after the fork.
 
-Local/testing access is automatic. In production, add authentication middleware and define the gate:
+Configure authentication and the `viewEfficientQueues` gate before exposing the dashboard. See [dashboard access and storage](DASHBOARD.md).
 
-```php
-'dashboard' => array(
-    'enabled' => true,
-    'path' => 'operations/queues',
-    'middleware' => array('web', 'auth'),
-),
-```
+## Run a canary
 
-```php
-Gate::define('viewEfficientQueues', function ($user) {
-    return $user && in_array($user->email, config('operations.queue_operators'), true);
-});
-```
+Use a separate staging deployment or local application with its own queue backend, cache, and telemetry. Keep strict fork safety enabled. Use the canary that matches how you run workers.
 
-## 5. Audit application boot
+### Static queue
 
-Start an empty staging worker in strict mode:
+In the isolated application's configuration, leave `pools.resolver` unset. Put one representative job on the isolated Redis queue and run one slot. Use a repeatable job that can finish before the backend can make it visible again through `retry_after` or its visibility timeout. Laravel's one-shot path does not arm the worker's `--timeout` alarm.
 
 ```bash
 php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --once --json
 ```
 
-If the seal rejects a socket, identify the eager service provider, make it lazy or add a sanitizer, initialize it after fork, and repeat. Do not silence unknown sockets.
+### Dynamic pools
 
-## 6. Add preloaders
+Configure the isolated application's resolver to return one pool with `name` set to `smoke`, `connection` to `redis`, `queue` to `efficient-queues-smoke`, and `workers` to `1`. Put the representative job on that queue and start the master in the foreground:
 
-Preload data useful to most jobs and mostly read-only: compiled maps, immutable configuration, parsers, template metadata, locale catalogs, and connection-free reference data. Avoid user/request state, mutable caches, clients, locks, transactions, and rare queue-specific data.
-
-Measure with PSS; more preload is not automatically better.
-
-## 7. Change topology
-
-Existing 16-process Supervisor pool:
-
-```ini
-command=php /var/www/artisan queue:work redis --queue=critical,default --sleep=1 --timeout=90 --tries=3
-numprocs=16
+```bash
+php artisan queue:cow-work --json
 ```
 
-Replacement:
+Wait for `pool_topology_updated` to list your pool with one desired slot. Confirm the job succeeded and was acknowledged, then send the foreground master `SIGINT` with Ctrl+C and check for `master_stopped`. The resolver supplies the connection, queue and slot count. Dynamic mode rejects `--once` and the empty-queue stop flags.
 
-```ini
-command=php /var/www/artisan queue:cow-work redis --queue=critical,default --workers=16 --sleep=1 --timeout=90 --tries=3
-numprocs=1
-stopasgroup=true
-killasgroup=true
-stopwaitsecs=120
+In either mode, confirm the queue has no ready or reserved copy of the completed job. If the seal rejects a socket, find the eager connection and initialize it after the fork or add a sanitizer. See [Fork Safety](FORK-SAFETY.md) for examples. Before moving a production queue, check success, exceptions, release, retries, timeouts, and graceful drain. Compare CPU, throughput and aggregate PSS/USS with the existing worker.
+
+Set the process manager to one master per static pool and give that master the desired worker count. For example, replacing 16 separately supervised workers with `--workers=16` requires setting `numprocs=1`. For a [dynamic pool resolver](OPERATIONS.md#dynamic-pools), omit `--queue` and `--workers`.
+
+## Upgrade or roll back
+
+Keep the previous deployment and Composer lockfile, and back up the telemetry database before changing its schema. Apply pending migrations on the same telemetry connection using the migration path above for a dedicated database. Follow the [deployment sequence](OPERATIONS.md#deploys), then verify the replacement master and a successful attempt before increasing capacity.
+
+An upgrade from 0.1 adds pool columns. A stock 0.2 schema already contains those columns. Keep the schema when rolling back only the package to 0.2, or when any running observer still writes pool fields.
+
+If you upgrade from 0.1 and maintain published migrations in a dedicated directory, copy `2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php` from the installed package's `database/migrations` directory into the directory your deployment migrates, such as `database/migrations/telemetry`. Keep the filename and preserve any local changes in the published copies. If the new file already exists there, review and reconcile it before running migrations on the telemetry connection.
+
+### Rehearse a SQLite schema rollback
+
+A schema rollback to the 0.1 shape removes the saved pool assignments, worker connection and queue metadata, and master topology. Reapplying the migration restores the columns with empty values. Keep a backup if you need the old values. Stop every master and observer writing to the database before the schema downgrade. Resume writers only with a build that supports the downgraded schema, or after restoring the schema they expect.
+
+The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup. Use the [corrected migration at commit `6cc7364`](https://github.com/FacuM/laravel-efficient-queues/blob/6cc73642da901d939802980e5b1bd55f911b820f/database/migrations/2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php), which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
+
+Save the corrected file in a scratch directory such as `database/rollback` under its original filename. If you use published copies, compare that file with the copy in the directory your deployment actually migrates:
+
+```bash
+migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php
+published_dir=database/migrations/telemetry
+diff -u "$published_dir/$migration" \
+    "database/rollback/$migration"
 ```
 
-Keeping both `numprocs=16` and `--workers=16` creates 256 slots and 16 zygotes.
+Use the corrected published file with any local changes preserved. For a vendor-only installation, use the scratch copy from the linked commit. Keep the original filename so Laravel can find the migration's record. Point Artisan directly at the corrected file and leave the tagged vendor files untouched:
 
-For dynamic pools, configure a `PoolTopologyResolver` under `efficient-queues.pools.resolver` and omit `--queue` and `--workers` from the process-manager command. The observer performs the first resolution after fork; no slots start until it returns a valid topology.
+```bash
+migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php
+rollback_file="database/rollback/$migration"
+php artisan migrate:status --path="$rollback_file"
+# Run only after confirming this is the most recently applied migration.
+php artisan migrate:rollback --step=1 --path="$rollback_file"
+```
 
-## 8. Canary
+Use the actual published file for `rollback_file` if your app manages the migration. Add `--database=telemetry` to both commands when that connection holds the schema and migration records. Check the latest entry in that connection's migration history before running the single-step rollback. If another migration was applied later, plan that rollback order separately. After the rehearsal, confirm the pool columns are gone and the remaining telemetry rows are intact before repeating the procedure in a deployment.
 
-Route one low-risk queue or small traffic share to COW. Validate outcomes, retry/timeout behavior, deploy drains, PSS/USS/private dirty, CPU, throughput, broker connections, native extensions, MongoDB/HTTP clients, dashboard authorization, and redaction. Exercise success, release, failure, and timeout.
+In a non-interactive production deployment, Laravel requires `--force` on `migrate:rollback`. Add it after verifying the backup, the target connection, and that the pool migration is the latest applied migration on that connection.
 
-## 9. Roll out by profile
+### Keep migrations scoped after returning to v0.1.0
 
-Read-heavy medium/long jobs benefit most. Keep separate pools for tiny fork-bound jobs, jobs that mutate huge graphs, and native clients without verified sanitizers.
+On Laravel 12 and 13, the `v0.1.0` service provider always registers the package's vendor migration directory, even with `telemetry.load_migrations=false`. That tag ships `2026_01_01_000000_create_efficient_queue_telemetry_tables.php`, which uses the connection selected by Artisan.
+
+If you restored `v0.1.0` after the scoped pool-fields rollback and keep telemetry on a separate connection, run application migrations from app-only paths. For example, if the app's migrations are directly in `database/migrations` and your telemetry copies are in the separate subdirectory `database/migrations/telemetry`, use:
+
+```bash
+php artisan migrate --database=sqlite --path=database/migrations
+```
+
+Use your app's actual connection name and pass each app-only path explicitly. Move any published telemetry migration out of those paths first. If you need to migrate the dedicated telemetry connection, point `--path` at its dedicated directory or at the exact vendor migration file. Keep its original filename so Laravel can match the migration history.
+
+Avoid an unscoped `php artisan migrate` on this tag because it can create telemetry tables in the application database. Avoid `php artisan migrate --database=telemetry` without `--path` because it can apply app migrations to the telemetry database. After the scoped pool-fields rollback, an additional unscoped `migrate:rollback --database=telemetry --step=1` can drop the base telemetry tables. Keep those tables and their migration history when reverting the package.
 
 ## Command mapping
 
 | Native option | COW behavior |
 | --- | --- |
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
-| `--once` | One slot; exits after one attempt or empty check. |
+| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
-| `--max-jobs`, `--max-time` | Global across the master. |
-| `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. |
-| `--sleep`, `--rest` | Native empty sleep; replacement delay. |
+| `--max-jobs`, `--max-time` | Global across the master. On `v0.2.0`, omit `--max-jobs` for dynamic pools or upgrade before using it. The reviewed build [rotates reservation capacity and paces empty retries](OPERATIONS.md#dynamic-pools). |
+| `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
+| `--sleep` | Native empty-queue sleep. While the timed empty interval is open, once every slot confirms empty the master schedules the next probes using `--sleep` with a 100 ms minimum. |
+| `--rest` | Master-side slot replacement delay. The timed reprobe schedule above overrides this delay. A slot whose earlier probe expires at the deadline can still wait for its normal replacement delay. |
 | `--workers` | New internal concurrency. |
 | `--json` | New newline-delimited events. |
 
 Deprecated `--daemon` is accepted and has no additional effect.
+
+In `v0.2.0`, a one-shot run reports `once_completed` when its worker exits, even if a custom callback returned `null` without reading. A run with `--stop-when-empty` can report `queue_empty` in the same situation while jobs are still queued. Check the backend before treating either exit reason as confirmation that the queue was drained.
+
+The tag requires `--stop-when-empty` to enable the master's empty-queue check. Passing both empty flags can still exit early. On runtimes with the native `stopWhenEmptyFor` worker option, including Laravel 13.45.0, the tag leaves timing to Laravel. Laravel can stop a child after one empty read because `--stop-when-empty` is also set. The master can then report `queue_empty` as soon as it accepts the empty result from each slot, before the requested interval passes. Use the reviewed build if you need the master to enforce an empty interval across all slots.
+
+In the reviewed build, a custom Laravel pop callback must use the supplied `$pop` function to confirm that every requested queue is empty. The callback can inspect the application queue manager and its original driver. If it returns `null` after a direct driver read or without reading, the result stays unconfirmed. With `--once`, the master exits with `once_skipped`. With `--stop-when-empty` or `--stop-when-empty-for`, it warns once (`unconfirmed_custom_pop` in JSON output) and waits at least one second before retrying that slot. A longer `--rest` still applies. The worker can still process jobs returned by the callback. Use `--max-time` to limit how long the master keeps probing before it starts a graceful shutdown.

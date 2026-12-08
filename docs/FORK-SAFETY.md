@@ -21,12 +21,7 @@ Strict mode makes an unexplained socket a startup failure. Non-strict mode warns
 
 ## Reconnect after fork
 
-Processes sharing one inherited TCP stream can interleave frames, close each other's descriptor, or diverge from server transaction state.
-
-```text
-Wrong: boot → connect → fork → processes share descriptor
-Right: boot → seal → fork → child resolves connector → connect
-```
+Open connections after the fork. Processes sharing an inherited TCP stream can interleave frames, close the connection unexpectedly, or disagree about transaction state.
 
 The worker resolves `queue.worker` after `afterFork`. The observer resolves telemetry storage after its own `afterFork`.
 
@@ -80,6 +75,32 @@ Without `/proc`, the package warns that auditing is unavailable. Responsibility 
 Workers reseed `mt_rand()` after fork. Use `random_bytes()` for identifiers and secrets. Reset custom pseudo-random services with a sanitizer.
 
 Buffered log handlers can duplicate records or inherit transports. Prefer unbuffered local streams and lazily connected remote handlers in children.
+
+## Preload immutable data
+
+Use a preloader for data that many jobs read and can safely share. Bind the application's routing table as a singleton in a service provider's `register()` method:
+
+```php
+$this->app->singleton(\App\Queue\RoutingTable::class, function () {
+    return new \App\Queue\RoutingTable();
+});
+```
+
+Warm that binding before the fork. Jobs should resolve or inject the same `App\Queue\RoutingTable` class to reuse the warmed instance inherited by the child.
+
+```php
+namespace App\Queue;
+
+class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloader
+{
+    public function preload($application)
+    {
+        $application->make(\App\Queue\RoutingTable::class)->warm();
+    }
+}
+```
+
+Add `\App\Queue\RoutingTablePreloader::class` to the `preload.preloaders` array in `config/efficient-queues.php`. The constructor and `warm()` should use local data, such as an in-memory configuration array. Leave database, cache, or HTTP connections to the child.
 
 ## Preloader checklist
 

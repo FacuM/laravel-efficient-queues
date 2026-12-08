@@ -81,7 +81,7 @@ Only historical runs/samples and stopped master/worker rows older than the cutof
 
 ## Stale rows
 
-An uncatchable master failure cannot emit `master_stopped`, so an old row may remain marked running. Treat old heartbeats as stale. `v0.1.0` deliberately has no control action based on telemetry state.
+A master killed without a chance to shut down can leave a row marked running. Use the heartbeat age and process manager to check whether the master is still alive. The dashboard is read-only.
 
 ## Disable
 
