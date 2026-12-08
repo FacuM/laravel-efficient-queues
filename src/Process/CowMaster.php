@@ -609,7 +609,8 @@ class CowMaster
         if ($needsBackoff) {
             $restartDelay = max($restartDelay, $this->connectionFailureBackoff($slot['key']));
         }
-        if ($slot['empty_unconfirmed'] && $exitCode === 0 && !$slot['started'] &&
+        $cappedDynamic = $this->dynamicPools && $this->options->integer('max_jobs') > 0;
+        if (!$cappedDynamic && $slot['empty_unconfirmed'] && $exitCode === 0 && !$slot['started'] &&
             !$this->shutdownRequested && !$this->options->bool('once')) {
             $restartDelay = max($restartDelay, 1);
             if (!$this->warnedUnconfirmedCustomPop) {
@@ -623,9 +624,10 @@ class CowMaster
         }
         $now = $this->clock->microtime();
         $this->nextSpawnAt[$slot['key']] = $now + $restartDelay;
-        if ($this->dynamicPools && $this->options->integer('max_jobs') > 0 && !$needsBackoff &&
+        if ($cappedDynamic && !$needsBackoff &&
             !$this->shutdownRequested && !$this->paused && $this->pauseSignal === null &&
-            !$slot['retiring'] && !$slot['started'] && $exitCode === 0 && $slot['empty_probe_at'] !== null) {
+            !$slot['retiring'] && !$slot['started'] && $exitCode === 0 &&
+            ($slot['empty_probe_at'] !== null || $slot['empty_unconfirmed'])) {
             $this->cappedEmptyRetryAt[$slot['key']] = $now + self::CAPPED_EMPTY_RETRY_SECONDS;
         }
         $this->forward($this->event('worker_exited', array(
