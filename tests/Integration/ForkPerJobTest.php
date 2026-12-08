@@ -54,7 +54,7 @@ class ForkPerJobTest extends TestCase
 
         $status = Artisan::call('queue:cow-work', array(
             'connection' => 'database',
-            '--workers' => 2,
+            '--workers' => 1,
             '--stop-when-empty' => true,
             '--sleep' => 0,
             '--timeout' => 10,

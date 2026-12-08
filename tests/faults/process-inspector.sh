@@ -19,7 +19,12 @@ children_of() {
     local path="/proc/$pid/task/$pid/children"
     if [ -r "$path" ]; then
         tr ' ' '\n' < "$path" | awk 'NF'
+        return
     fi
+    local status
+    for status in /proc/[0-9]*/status; do
+        awk -v parent="$pid" '$1 == "PPid:" && $2 == parent { split(FILENAME, parts, "/"); print parts[3] }' "$status" 2>/dev/null || true
+    done
 }
 
 process_title() {
@@ -48,7 +53,7 @@ while IFS= read -r child_pid; do
     if [ "$state" = "Z" ]; then
         zombie_pids+=("$child_pid")
     fi
-    if [[ "$title" == *"efficient-queue: slot "* ]]; then
+    if [[ "$title" == *"efficient-queue: slot "* || "$title" =~ efficient-queue:\ .+\ slot\ [0-9]+ ]]; then
         worker_pids+=("$child_pid")
     elif [[ "$title" == *"efficient-queue: observer"* ]]; then
         observer_pids+=("$child_pid")

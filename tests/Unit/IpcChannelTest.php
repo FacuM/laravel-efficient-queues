@@ -35,11 +35,29 @@ class IpcChannelTest extends TestCase
         $writer = new IpcChannel($pair[0], 1024, true);
         $reader = new IpcChannel($pair[1], 1024, false);
 
-        $writer->send('large', array('value' => str_repeat('x', 4096)));
+        $this->assertFalse($writer->send('large', array('value' => str_repeat('x', 4096))));
         $events = $reader->receive();
 
         $this->assertSame('event_truncated', $events[0]['type']);
         $this->assertSame('large', $events[0]['payload']['original_type']);
+
+        $writer->close();
+        $reader->close();
+    }
+
+    public function testItRetainsLifecycleDataWhenDescriptiveMetadataCannotBeEncoded()
+    {
+        $pair = IpcChannel::pair();
+        $writer = new IpcChannel($pair[0], 1024, true);
+        $reader = new IpcChannel($pair[1], 1024);
+        $fallback = array('run_id' => 'run-1');
+
+        $this->assertTrue($writer->send('job_started', $fallback + array('job_name' => "\xFF"), $fallback));
+        $events = $reader->receive();
+
+        $this->assertCount(1, $events);
+        $this->assertSame('job_started', $events[0]['type']);
+        $this->assertSame($fallback, $events[0]['payload']);
 
         $writer->close();
         $reader->close();

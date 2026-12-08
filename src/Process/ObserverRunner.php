@@ -35,6 +35,7 @@ class ObserverRunner
         $this->setProcessTitle('efficient-queue: observer');
         $this->dispatch(new ObserverBooting($masterId, getmypid()));
         $store = $this->resolveStore($channel);
+        $telemetryEnabled = !$store instanceof NullTelemetryStore;
         $batch = array();
         $running = true;
         $lastFlush = microtime(true);
@@ -43,6 +44,9 @@ class ObserverRunner
         $lastPrune = 0;
         $lastPoolRefresh = 0;
         $restartBaseline = null;
+        $hasRestartBaseline = false;
+        $sentRestartBaseline = false;
+        $pendingRestarts = array();
         $queueContext = array();
         $flushInterval = max(0.01, ((int) $this->config('telemetry.flush_interval_milliseconds', 250)) / 1000);
         $batchSize = max(1, (int) $this->config('telemetry.batch_size', 100));
@@ -68,7 +72,13 @@ class ObserverRunner
                         ? $event['payload']['pools']
                         : array();
                 }
-                $batch[] = $event;
+                if ($telemetryEnabled) {
+                    $batch[] = $event;
+                }
+            }
+
+            if (!$running || $channel->isEof()) {
+                break;
             }
 
             $now = microtime(true);
@@ -84,18 +94,29 @@ class ObserverRunner
             }
 
             if (($now - $lastRestartCheck) >= 1) {
-                $restartValue = $this->restartValue();
-                if ($restartBaseline === null) {
-                    $restartBaseline = $restartValue;
-                    $channel->send('restart_baseline', array('value' => $restartValue));
-                } elseif ($restartValue !== null && $restartValue != $restartBaseline) {
-                    $channel->send('restart_requested', array('previous' => $restartBaseline, 'current' => $restartValue));
-                    $restartBaseline = $restartValue;
+                $restartRead = QueueRestartMarker::read($this->application);
+                if ($restartRead !== null) {
+                    $restartValue = $restartRead['value'];
+                    if (!$hasRestartBaseline) {
+                        $restartBaseline = $restartValue;
+                        $hasRestartBaseline = true;
+                    } elseif ($restartValue !== null && $restartValue !== $restartBaseline &&
+                        !in_array($restartValue, $pendingRestarts, true)) {
+                        // Keep the in-flight request and the latest distinct marker during IPC retries.
+                        $pendingRestarts[$pendingRestarts ? 1 : 0] = $restartValue;
+                    }
+                }
+                if ($hasRestartBaseline && !$sentRestartBaseline) {
+                    $sentRestartBaseline = $channel->send('restart_baseline', array('value' => $restartBaseline));
+                }
+                if ($sentRestartBaseline && $pendingRestarts &&
+                    $channel->send('restart_requested', array('current' => $pendingRestarts[0]))) {
+                    $restartBaseline = array_shift($pendingRestarts);
                 }
                 $lastRestartCheck = $now;
             }
 
-            if ($queueContext && ($now - $lastDepthCheck) >= 5) {
+            if ($telemetryEnabled && $queueContext && ($now - $lastDepthCheck) >= 5) {
                 $depthEvents = $this->queueDepthEvents($masterId, $queueContext);
                 if ($depthEvents) {
                     $this->flush($store, $depthEvents, $channel);
@@ -103,14 +124,11 @@ class ObserverRunner
                 $lastDepthCheck = $now;
             }
 
-            if (($now - $lastPrune) >= 3600) {
+            if ($telemetryEnabled && ($now - $lastPrune) >= 3600) {
                 $this->prune($store, $channel);
                 $lastPrune = $now;
             }
 
-            if ($channel->isEof()) {
-                $running = false;
-            }
         }
 
         if ($batch) {
@@ -141,13 +159,19 @@ class ObserverRunner
                 $this->poolResolver->resolve(),
                 $this->application['config']->get('queue.default')
             ));
-            $hash = sha1(json_encode($pools));
+            $encoded = json_encode($pools);
+            if ($encoded === false) {
+                throw new \InvalidArgumentException('Pool topology must be JSON serializable.');
+            }
+            $hash = sha1($encoded);
             if ($hash === $this->lastPoolTopologyHash) {
                 return;
             }
 
+            if (!$channel->send('pool_topology', array('pools' => $pools))) {
+                throw new \RuntimeException('Unable to send the pool topology to the master.');
+            }
             $this->lastPoolTopologyHash = $hash;
-            $channel->send('pool_topology', array('pools' => $pools));
         } catch (\Throwable $exception) {
             $channel->send('observer_error', array(
                 'operation' => 'resolve_pool_topology',
@@ -201,19 +225,10 @@ class ObserverRunner
         }
     }
 
-    private function restartValue()
-    {
-        try {
-            return $this->application->make('cache')->get('illuminate:queue:restart');
-        } catch (\Throwable $exception) {
-            return null;
-        }
-    }
-
     private function queueDepthEvents($masterId, array $context)
     {
         $events = array();
-        if (isset($context['pools']) && is_array($context['pools']) && $context['pools']) {
+        if (isset($context['pools']) && is_array($context['pools'])) {
             foreach ($context['pools'] as $pool) {
                 if (!is_array($pool)) {
                     continue;

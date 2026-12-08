@@ -20,6 +20,8 @@ class ForkSafetyGuard
 
     public function seal()
     {
+        $this->sanitizers = array();
+        $this->warnings = array();
         $this->resolveSanitizers();
         $this->sanitizeDatabaseConnections();
         $this->sanitizeRedisConnections();
@@ -33,6 +35,16 @@ class ForkSafetyGuard
             gc_collect_cycles();
         }
 
+        $this->auditOpenSockets();
+
+        return $this->warnings;
+    }
+
+    public function verifySeal()
+    {
+        $this->sanitizeDatabaseConnections();
+        $this->sanitizeRedisConnections();
+        $this->sanitizeQueueConnections();
         $this->auditOpenSockets();
 
         return $this->warnings;

@@ -41,6 +41,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
         $timestamp = $this->databaseTimestamp(isset($event['timestamp']) ? $event['timestamp'] : null);
 
         if ($type === 'master_started') {
+            $started = isset($payload['started_at']) ? $this->databaseTimestamp($payload['started_at']) : $timestamp;
             $this->upsert($this->table('masters'), array('id' => $payload['master_id']), array(
                 'host' => $this->value($payload, 'host'),
                 'pid' => $this->value($payload, 'pid'),
@@ -54,10 +55,10 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
                 'laravel_version' => $this->value($payload, 'laravel_version'),
                 'baseline_pss_kb' => $this->nested($payload, array('baseline_memory', 'pss_kb')),
                 'baseline_uss_kb' => $this->nested($payload, array('baseline_memory', 'uss_kb')),
-                'started_at' => $timestamp,
+                'started_at' => $started,
                 'heartbeat_at' => $timestamp,
                 'updated_at' => $timestamp,
-                'created_at' => $timestamp,
+                'created_at' => $started,
             ));
             return;
         }
@@ -109,6 +110,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
         if ($type === 'worker_exited') {
             $this->updateWorker($payload, array(
                 'state' => $this->value($payload, 'state', 'exited'),
+                'current_run_id' => null,
                 'exit_code' => $this->value($payload, 'exit_code'),
                 'exit_signal' => $this->value($payload, 'exit_signal'),
                 'stopped_at' => $timestamp,
@@ -206,36 +208,18 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
         $memory = $this->rows($this->table('memory_samples')->orderBy('sampled_at', 'desc')->limit(120)->get());
         $depths = $this->rows($this->table('queue_depths')->orderBy('sampled_at', 'desc')->limit(200)->get());
 
-        $activeMasters = 0;
-        $activePss = 0;
-        foreach ($masters as $master) {
-            if (isset($master['status']) && $master['status'] === 'running') {
-                $activeMasters++;
-                if (isset($master['last_pss_kb'])) {
-                    $activePss += (int) $master['last_pss_kb'];
-                }
-            }
-        }
-
-        $activeWorkers = 0;
-        $running = 0;
-        foreach ($workers as $worker) {
-            if (isset($worker['state']) && in_array($worker['state'], array('booting', 'idle', 'running', 'stopping'), true)) {
-                $activeWorkers++;
-            }
-            if (isset($worker['state']) && $worker['state'] === 'running') {
-                $running++;
-            }
-        }
+        $activeMasters = $this->table('masters')->where('status', 'running');
+        $activeWorkers = $this->table('workers')
+            ->whereIn('state', array('booting', 'idle', 'running', 'stopping'));
 
         return array(
             'available' => true,
             'summary' => array(
-                'masters' => $activeMasters,
-                'workers' => $activeWorkers,
-                'running_jobs' => $running,
+                'masters' => (int) $activeMasters->count(),
+                'workers' => (int) $activeWorkers->count(),
+                'running_jobs' => (int) $this->table('workers')->where('state', 'running')->count(),
                 'recent_jobs' => count($jobs),
-                'pss_kb' => $activePss,
+                'pss_kb' => (int) $activeMasters->sum('last_pss_kb'),
             ),
             'masters' => $masters,
             'workers' => $workers,
@@ -247,7 +231,7 @@ abstract class AbstractDatabaseTelemetryStore implements TelemetryStore
 
     public function prune(DateTimeInterface $before)
     {
-        $timestamp = $before->format('Y-m-d H:i:s');
+        $timestamp = gmdate('Y-m-d H:i:s', $before->getTimestamp());
         $deleted = 0;
         $deleted += $this->table('job_runs')->where('started_at', '<', $timestamp)->delete();
         $deleted += $this->table('memory_samples')->where('sampled_at', '<', $timestamp)->delete();

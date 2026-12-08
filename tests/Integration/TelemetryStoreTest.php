@@ -71,6 +71,100 @@ class TelemetryStoreTest extends TestCase
         $response->assertJsonPath('recent_jobs.0.job_name', 'App\\Jobs\\ReportJob');
     }
 
+    public function testPoolMigrationRepairsAndResumesAfterAnIndexWasDropped()
+    {
+        $migration = new \AddPoolFieldsToEfficientQueueTelemetryTables();
+        $table = 'efficient_queue_job_runs';
+        Schema::table($table, function ($blueprint) {
+            $blueprint->dropIndex(array('pool_name'));
+        });
+        $this->assertTrue(Schema::hasColumn($table, 'pool_name'));
+
+        $migration->up();
+        $this->assertTrue(Schema::hasIndex($table, array('pool_name')));
+        Schema::table($table, function ($blueprint) {
+            $blueprint->dropIndex(array('pool_name'));
+        });
+        $migration->down();
+        $migration->down();
+        $this->assertFalse(Schema::hasColumn($table, 'pool_name'));
+        $migration->up();
+        $this->assertTrue(Schema::hasIndex($table, array('pool_name')));
+    }
+
+    public function testFreshTelemetryCanRecordPoolDataAfterTheCreateMigration()
+    {
+        $migration = new \CreateEfficientQueueTelemetryTables();
+        $migration->down();
+        $migration->up();
+
+        $store = $this->app->make(TelemetryStoreFactory::class)->make();
+        $events = $this->events();
+        foreach ($events as &$event) {
+            $event['payload']['pool'] = 'critical';
+        }
+        unset($event);
+        $store->persist($events);
+
+        $this->assertSame('critical', $store->snapshot(20)['recent_jobs'][0]['pool_name']);
+    }
+
+    public function testFleetSummaryIsIndependentOfDashboardRowLimits()
+    {
+        $db = $this->app['db']->connection('sqlite');
+        for ($index = 1; $index <= 51; $index++) {
+            $db->table('efficient_queue_masters')->insert(array(
+                'id' => 'master-' . $index, 'status' => 'running', 'last_pss_kb' => 100,
+            ));
+        }
+        for ($index = 1; $index <= 501; $index++) {
+            $db->table('efficient_queue_workers')->insert(array(
+                'id' => 'worker-' . $index, 'master_id' => 'master-1', 'slot' => $index, 'state' => 'running',
+            ));
+        }
+
+        $snapshot = $this->app->make(TelemetryStoreFactory::class)->make()->snapshot();
+
+        $this->assertCount(50, $snapshot['masters']);
+        $this->assertCount(500, $snapshot['workers']);
+        $this->assertSame(51, $snapshot['summary']['masters']);
+        $this->assertSame(501, $snapshot['summary']['workers']);
+        $this->assertSame(501, $snapshot['summary']['running_jobs']);
+        $this->assertSame(5100, $snapshot['summary']['pss_kb']);
+    }
+
+    public function testObserverReplayRetainsTheOriginalMasterStartTime()
+    {
+        $store = $this->app->make(TelemetryStoreFactory::class)->make();
+        $started = $this->events()[0];
+        $started['payload']['started_at'] = $started['timestamp'];
+        $store->persist(array($started));
+
+        $started['timestamp'] = '2026-08-07T08:00:00Z';
+        $store->persist(array($started));
+
+        $master = $store->snapshot()['masters'][0];
+        $this->assertSame('2026-08-07 07:00:00', $master['started_at']);
+        $this->assertSame('2026-08-07 08:00:00', $master['heartbeat_at']);
+    }
+
+    public function testMasterStartFallbackKeepsTheEventTimeInUtc()
+    {
+        $originalZone = date_default_timezone_get();
+        date_default_timezone_set('America/Argentina/Buenos_Aires');
+        try {
+            $store = $this->app->make(TelemetryStoreFactory::class)->make();
+            $store->persist(array($this->events()[0]));
+            $master = $store->snapshot()['masters'][0];
+
+            $this->assertSame('2026-08-07 07:00:00', $master['started_at']);
+            $this->assertSame($master['started_at'], $master['created_at']);
+            $this->assertSame($master['started_at'], $master['heartbeat_at']);
+        } finally {
+            date_default_timezone_set($originalZone);
+        }
+    }
+
     public function testItPrunesExpiredHistory()
     {
         $store = $this->app->make(TelemetryStoreFactory::class)->make();
@@ -80,6 +174,14 @@ class TelemetryStoreTest extends TestCase
 
         $this->assertGreaterThanOrEqual(3, $deleted);
         $this->assertCount(0, $store->snapshot(20)['recent_jobs']);
+    }
+
+    public function testPoolMigrationRollsBackAndCanBeReapplied()
+    {
+        $this->assertSame(0, Artisan::call('migrate:rollback', array('--step' => 1, '--force' => true)));
+        $this->assertFalse(Schema::hasColumn('efficient_queue_workers', 'pool_name'));
+        $this->assertSame(0, Artisan::call('migrate', array('--force' => true)));
+        $this->assertTrue(Schema::hasColumn('efficient_queue_workers', 'pool_name'));
     }
 
     private function events()

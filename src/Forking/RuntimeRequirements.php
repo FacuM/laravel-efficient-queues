@@ -18,6 +18,8 @@ class RuntimeRequirements
             'pcntl_fork',
             'pcntl_waitpid',
             'pcntl_signal',
+            'pcntl_signal_get_handler',
+            'pcntl_sigprocmask',
             'pcntl_async_signals',
             'posix_getpid',
             'posix_kill',

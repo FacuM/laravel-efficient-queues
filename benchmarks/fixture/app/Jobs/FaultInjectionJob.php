@@ -40,7 +40,19 @@ class FaultInjectionJob implements ShouldQueue
             }
         }
 
+        if ($this->mode === 'master-loss-once' && $this->claimMarker()) {
+            sleep(max(1, $this->durationSeconds));
+            throw new \RuntimeException('The supervisor did not interrupt the held job.');
+        }
+
         if ($this->mode === 'kernel-oom-once' && $this->claimMarker()) {
+            $deadline = microtime(true) + 15;
+            while (!is_file($this->markerPath() . '.armed')) {
+                if (microtime(true) >= $deadline) {
+                    throw new \RuntimeException('The OOM allocator was not moved into its test cgroup.');
+                }
+                usleep(20000);
+            }
             ini_set('memory_limit', '-1');
             $chunks = [];
             while (true) {

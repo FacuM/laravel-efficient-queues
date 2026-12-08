@@ -2,6 +2,14 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Console\CommandOptions;
+use FacuM\EfficientQueues\Contracts\ForkSanitizer;
+use FacuM\EfficientQueues\Events\ChildBooting;
+use FacuM\EfficientQueues\Events\ChildFinished;
+use FacuM\EfficientQueues\Events\MasterStopping;
+use FacuM\EfficientQueues\Events\ObserverBooting;
+use FacuM\EfficientQueues\Ipc\IpcChannel;
+use FacuM\EfficientQueues\Process\CowMaster;
 use FacuM\EfficientQueues\Tests\Fixtures\LifecycleJob;
 use FacuM\EfficientQueues\Tests\Fixtures\BlockingJob;
 use FacuM\EfficientQueues\Tests\Fixtures\DisconnectingQueueConnector;
@@ -70,6 +78,7 @@ class ProcessLifecycleTest extends TestCase
         @unlink($this->outputPath . '.php-oom.marker');
         @unlink($this->poolTopologyPath);
         @unlink($this->releasePath);
+        (new \Illuminate\Filesystem\Filesystem())->deleteDirectory($this->outputPath . '.cache');
     }
 
     public function testMaximumJobsIsGlobalAcrossConcurrentSlots()
@@ -84,6 +93,534 @@ class ProcessLifecycleTest extends TestCase
         $this->assertCount(2, $this->outputLines());
         $this->assertSame(2, $this->telemetry()->table('efficient_queue_job_runs')->count());
         $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testAnOversizedFailureStillCountsAsOneAttempt()
+    {
+        $this->app['config']->set('efficient-queues.process.event_max_bytes', 1024);
+        Bus::dispatch(new LifecycleJob('long-error', $this->outputPath));
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertSame(1, $this->app['db']->table('jobs')->count());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testStopWhenEmptyForAppliesWithoutTheImmediateStopFlag()
+    {
+        $startedAt = microtime(true);
+
+        $status = $this->runWorker(array('--stop-when-empty-for' => 2, '--max-time' => 5));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertGreaterThanOrEqual(2, microtime(true) - $startedAt);
+        $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testUnconfirmedCustomPopCanStillProcessAJobAndLaterConfirmEmpty()
+    {
+        $worker = $this->app['queue.worker'];
+        if (!method_exists($worker, 'popUsing')) {
+            $this->markTestSkipped('The installed Laravel Worker has no custom pop callbacks.');
+        }
+        $name = 'custom-pop-retry';
+        $worker->setName($name);
+        $marker = $this->releasePath;
+        $worker::popUsing($name, function ($pop, $queue) use ($marker) {
+            if (!is_file($marker)) {
+                touch($marker);
+                return null;
+            }
+
+            $job = app('queue')->connection('database')->pop($queue);
+
+            return $job !== null ? $job : $pop($queue);
+        });
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        try {
+            $status = $this->runWorker(array('--stop-when-empty' => true, '--max-time' => 8));
+            $events = $this->jsonOutputEvents();
+            $terminal = $this->lastEventPayload($events, 'master_stopped');
+            $this->assertSame(0, $status);
+            $this->assertSame('unconfirmed_custom_pop', $this->lastEventPayload($events, 'warning')['code']);
+            $this->assertSame('queue_empty', $terminal['reason']);
+            $this->assertSame(1, $terminal['jobs_finished']);
+            $this->assertCount(1, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        } finally {
+            $worker::popUsing($name, null);
+            $worker->setName(null);
+        }
+    }
+
+    public function testEmptyIntervalRechecksTheQueueBeforeStopping()
+    {
+        $output = $this->outputPath;
+        $marker = $this->releasePath;
+        $this->app['events']->listen(ChildFinished::class, function () use ($output, $marker) {
+            if (!is_file($marker)) {
+                touch($marker);
+                file_put_contents($output, "first-probe\n", FILE_APPEND | LOCK_EX);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--stop-when-empty-for' => 1, '--sleep' => 2, '--max-time' => 17)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('first-probe', 5));
+            Bus::dispatch(new RecordingJob($this->outputPath));
+            $this->assertTrue($this->waitForExit($pid, $status, 20));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertCount(2, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+            $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+        }
+    }
+
+    public function testMaintenanceDoesNotCountAsEmptyAndForceProcessesTheJob()
+    {
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        Artisan::call('down');
+        try {
+            $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--max-time' => 3));
+
+            $this->assertSame(0, $status, Artisan::output());
+            $job = $this->app['db']->table('jobs')->first();
+            $this->assertNotNull($job);
+            $this->assertNull($job->reserved_at);
+            $this->assertSame(0, (int) $job->attempts);
+            $this->assertSame('max_time', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+
+            $status = $this->runWorker(array('--stop-when-empty-for' => 1, '--max-jobs' => 1, '--force' => true));
+
+            $this->assertSame(0, $status, Artisan::output());
+            $this->assertCount(1, $this->outputLines());
+            $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        } finally {
+            Artisan::call('up');
+        }
+    }
+
+    public function testEverySlotNeedsAnObservationAtOrAfterTheEmptyDeadline()
+    {
+        $master = $this->app->make(CowMaster::class);
+        $options = new \ReflectionProperty(CowMaster::class, 'options');
+        $emptySince = new \ReflectionProperty(CowMaster::class, 'emptySince');
+        $emptySlots = new \ReflectionProperty(CowMaster::class, 'emptySlots');
+        $reason = new \ReflectionProperty(CowMaster::class, 'shutdownReason');
+        foreach (array($options, $emptySince, $emptySlots, $reason) as $property) {
+            $property->setAccessible(true);
+        }
+        $evaluate = new \ReflectionMethod(CowMaster::class, 'evaluateEmptyProbes');
+        $evaluate->setAccessible(true);
+        $options->setValue($master, new CommandOptions(array(
+            'workers' => 2, 'stop_when_empty' => true, 'stop_when_empty_for' => 10,
+        )));
+
+        $emptySince->setValue($master, 100.0);
+        $emptySlots->setValue($master, array('default:1' => 109.9, 'default:2' => 109.9));
+        $evaluate->invoke($master, 109.9);
+        $this->assertNull($reason->getValue($master));
+        $this->assertSame(array(), $emptySlots->getValue($master));
+
+        $emptySlots->setValue($master, array('default:1' => 109.9, 'default:2' => 110.0));
+        $evaluate->invoke($master, 110.0);
+        $this->assertNull($reason->getValue($master));
+        $this->assertSame(array('default:2' => 110.0), $emptySlots->getValue($master));
+        $emptySlots->setValue($master, array('default:1' => 110.1, 'default:2' => 110.0));
+        $evaluate->invoke($master, 110.1);
+        $this->assertSame('queue_empty', $reason->getValue($master));
+    }
+
+    public function testPoolIsRetainedWhenAnEventNeedsTheObserverFallback()
+    {
+        $master = $this->app->make(CowMaster::class);
+        $observer = new \ReflectionProperty(CowMaster::class, 'observer');
+        $observer->setAccessible(true);
+        $forward = new \ReflectionMethod(CowMaster::class, 'forward');
+        $forward->setAccessible(true);
+        $sockets = IpcChannel::pair();
+        $sender = new IpcChannel($sockets[0], 1024);
+        $receiver = new IpcChannel($sockets[1], 1024);
+        try {
+            $observer->setValue($master, array('channel' => $sender));
+            $forward->invoke($master, array('type' => 'job_failed', 'payload' => array(
+                'run_id' => 'run', 'pool' => 'critical', 'status' => 'failed',
+                'exception_message' => str_repeat('message ', 200),
+            )));
+            $events = $receiver->receive();
+            $this->assertSame('critical', $events[0]['payload']['pool']);
+            $this->assertArrayNotHasKey('exception_message', $events[0]['payload']);
+        } finally {
+            $sender->close();
+            $receiver->close();
+        }
+    }
+
+    public function testAProbeReapedWhilePausedCannotSuppressTheSlotOnResume()
+    {
+        $masterPid = getmypid();
+        $marker = $this->releasePath;
+        $this->app['events']->listen(ChildFinished::class, function () use ($masterPid, $marker) {
+            if (!is_file($marker)) {
+                posix_kill($masterPid, SIGUSR2);
+                $deadline = microtime(true) + 3;
+                while (!is_file($marker) && microtime(true) < $deadline) {
+                    usleep(10000);
+                }
+            }
+        });
+        $paused = false;
+        $resumed = false;
+        $transitions = array();
+        $readMask = static function () {
+            pcntl_sigprocmask(SIG_BLOCK, array(SIGUSR2), $mask);
+            pcntl_sigprocmask(SIG_SETMASK, $mask);
+
+            return $mask;
+        };
+        $initialMask = $readMask();
+        $status = $this->app->make(CowMaster::class)->run($this->masterOptions(array(
+            'stop_when_empty' => true,
+        )), function ($type) use (&$paused, &$resumed, &$transitions, $marker, $masterPid, $readMask) {
+            if ($type === 'master_paused' || $type === 'master_resumed') {
+                $transitions[$type] = $readMask();
+            }
+            if ($type === 'master_paused') {
+                $paused = true;
+                touch($marker);
+            } elseif ($type === 'worker_exited' && $paused && !$resumed) {
+                Bus::dispatch(new RecordingJob($this->outputPath));
+                $resumed = true;
+                posix_kill($masterPid, SIGCONT);
+            }
+        });
+
+        $this->assertSame(0, $status);
+        $this->assertTrue($resumed);
+        $this->assertSame(array('master_paused' => $initialMask, 'master_resumed' => $initialMask), $transitions);
+        $this->assertCount(1, $this->outputLines());
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        $this->assertSame('queue_empty', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testAnExceptionalMasterExitFlushesAnInFlightAttempt()
+    {
+        Bus::dispatch(new LifecycleJob('slow', $this->outputPath, 1));
+        $failure = new \RuntimeException('test master reporter failure');
+
+        try {
+            $this->app->make(CowMaster::class)->run($this->masterOptions(array()), function ($type) use ($failure) {
+                if ($type === 'job_started') {
+                    throw $failure;
+                }
+            });
+            $this->fail('Expected the original reporter failure.');
+        } catch (\RuntimeException $seen) {
+            $this->assertSame($failure, $seen);
+        }
+
+        $this->assertSame('processed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertSame('fatal', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+    }
+
+    private function masterOptions(array $options)
+    {
+        return new CommandOptions($options + array(
+            'connection' => 'database', 'queue' => 'default', 'workers' => 1,
+            'sleep' => 0, 'memory' => 128, 'timeout' => 10, 'tries' => 1, 'max_time' => 5,
+        ));
+    }
+
+    public function testFirstQueueRestartOnAnEmptySharedCacheDrainsTheMaster()
+    {
+        $this->assertFirstQueueRestartDrainsTheMaster(false);
+    }
+
+    public function testQueueRestartRecoversAfterAnInvalidInitialCacheRead()
+    {
+        $this->assertFirstQueueRestartDrainsTheMaster(true);
+    }
+
+    private function assertFirstQueueRestartDrainsTheMaster($invalidFirstRead)
+    {
+        $this->app['config']->set('cache.default', 'file');
+        $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
+        $observerPids = $this->outputPath . '.restart-observer';
+        $baselineRead = $this->outputPath . '.restart-baseline-read';
+        $this->app['events']->listen(ObserverBooting::class, function () use (
+            $observerPids, $baselineRead, $invalidFirstRead
+        ) {
+            file_put_contents($observerPids, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
+            $this->app->instance('cache', new class($this->app['cache'], $baselineRead, $invalidFirstRead) {
+                private $cache;
+                private $baselineRead;
+                private $invalidFirstRead;
+
+                public function __construct($cache, $baselineRead, $invalidFirstRead)
+                {
+                    $this->cache = $cache;
+                    $this->baselineRead = $baselineRead;
+                    $this->invalidFirstRead = $invalidFirstRead;
+                }
+
+                public function get($key)
+                {
+                    $value = $this->cache->get($key);
+                    if ($value === null) {
+                        touch($this->baselineRead);
+                        return $this->invalidFirstRead ? new \stdClass() : null;
+                    }
+
+                    return $value;
+                }
+            });
+        });
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 8)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            // Even if slots start through the fallback, write the marker after the observer's empty read.
+            $deadline = microtime(true) + 5;
+            while (!is_file($baselineRead) && microtime(true) < $deadline) {
+                usleep(20000);
+            }
+            $this->assertFileExists($baselineRead);
+            $this->assertSame(0, Artisan::call('queue:restart'));
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($pid, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('queue_restart', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+            if ($invalidFirstRead) {
+                $this->assertCount(1, file($observerPids, FILE_IGNORE_NEW_LINES));
+            }
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+            @unlink($observerPids);
+            @unlink($baselineRead);
+        }
+    }
+
+    public function testWorkersServeDuringControlCacheOutageAndSigtermStillDrains()
+    {
+        $this->simulateControlCacheOutage();
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+        $master = pcntl_fork();
+        $this->assertNotSame(-1, $master);
+        if ($master === 0) {
+            exit($this->runWorker(array('--max-time' => 10)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            $this->assertTrue(posix_kill($master, SIGTERM));
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($master, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('sigterm', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($master)) {
+                posix_kill($master, SIGKILL);
+                pcntl_waitpid($master, $status);
+            }
+        }
+    }
+
+    public function testMasterCompletesAJobAfterTheControlCacheStartupWaitExpires()
+    {
+        $this->simulateControlCacheOutage();
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $this->assertSame(0, $this->runWorker(array('--max-jobs' => 1, '--max-time' => 8)), Artisan::output());
+        $this->assertCount(1, $this->outputLines());
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    private function simulateControlCacheOutage()
+    {
+        $this->app['events']->listen(ObserverBooting::class, function () {
+            $this->app->instance('cache', new class {
+                public function get($key)
+                {
+                    throw new \RuntimeException('Control cache temporarily unavailable.');
+                }
+            });
+        });
+    }
+
+    public function testControlBaselineSurvivesCacheEvictionAndObserverReplacement()
+    {
+        $this->app['config']->set('cache.default', 'file');
+        $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
+        $cache = $this->app->make('cache');
+        $key = 'illuminate:queue:restart';
+        $trace = $this->outputPath . '.cache-reads';
+        $stopping = $this->outputPath . '.master-stopping';
+        $this->app['events']->listen(MasterStopping::class, function ($event) use ($stopping) {
+            file_put_contents($stopping, $event->reason);
+        });
+        $this->app['events']->listen(ObserverBooting::class, function () use ($trace) {
+            $this->app->instance('cache', new class($this->app->make('cache'), $trace) {
+                private $cache;
+                private $trace;
+
+                public function __construct($cache, $trace)
+                {
+                    $this->cache = $cache;
+                    $this->trace = $trace;
+                }
+
+                public function get($key)
+                {
+                    $value = $this->cache->get($key);
+                    file_put_contents($this->trace, getmypid() . '|' . json_encode($value) . PHP_EOL, FILE_APPEND | LOCK_EX);
+
+                    return $value;
+                }
+            });
+        });
+        $cache->put($key, 123, 60);
+        Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
+        $master = pcntl_fork();
+        $this->assertNotSame(-1, $master);
+        if ($master === 0) {
+            exit($this->runWorker(array('--max-time' => 15)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            $layout = $this->waitForProcessLayout($master, 1, 5);
+            $cache->forget($key);
+            posix_kill($layout['observers'][0], SIGKILL);
+            $replacement = $this->waitForObserverReplacement($master, $layout['observers'][0], 1, 5);
+
+            $replacementPid = $replacement['observers'][0];
+            $this->assertTrue($this->waitForCacheReads($trace, $replacementPid . '|null', 1));
+
+            $cache->put($key, 123, 60);
+            // By its second read of 123, the replacement has already attempted the notification.
+            // ObserverRestartTest checks the master's handling of that notification without scheduling dependencies.
+            $this->assertTrue($this->waitForCacheReads($trace, $replacementPid . '|123', 2));
+            $this->assertFileDoesNotExist($stopping, 'The restored marker started a drain.');
+            $this->assertSame(0, Artisan::call('queue:restart'));
+            $deadline = microtime(true) + 5;
+            while (!is_file($stopping) && microtime(true) < $deadline) {
+                usleep(20000);
+            }
+            $this->assertFileExists($stopping);
+            $this->assertSame('queue_restart', file_get_contents($stopping));
+            touch($this->releasePath);
+            $this->assertTrue($this->waitForExit($master, $status, 8));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertSame('queue_restart', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        } finally {
+            touch($this->releasePath);
+            if ($this->processExists($master)) {
+                posix_kill($master, SIGKILL);
+                pcntl_waitpid($master, $status);
+            }
+            @unlink($trace);
+            @unlink($stopping);
+        }
+    }
+
+    private function waitForCacheReads($trace, $expected, $count)
+    {
+        $deadline = microtime(true) + 5;
+        do {
+            $reads = is_file($trace) ? file($trace, FILE_IGNORE_NEW_LINES) : array();
+            if (count(array_keys($reads, $expected, true)) >= $count) {
+                return true;
+            }
+            usleep(20000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
+    public function testObserverThatIgnoresTermCannotBlockMasterShutdown()
+    {
+        $path = $this->outputPath;
+        $this->app['events']->listen(ObserverBooting::class, function () use ($path) {
+            pcntl_signal(SIGTERM, SIG_IGN);
+            file_put_contents($path, (string) getmypid());
+            while (true) {
+                usleep(100000);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 1)));
+        }
+
+        $status = 0;
+        try {
+            $this->assertTrue($this->waitForOutputCount(1, 5));
+            $observer = (int) trim(file_get_contents($path));
+            $this->assertTrue($this->waitForExit($pid, $status, 6));
+            $this->assertTrue(pcntl_wifexited($status));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertFalse($this->processExists($observer));
+        } finally {
+            if (!empty($observer) && $this->processExists($observer)) {
+                posix_kill($observer, SIGKILL);
+            }
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
+        }
+    }
+
+    public function testArtisanLeavesUnrelatedChildrenAndSignalHandlersWithTheCaller()
+    {
+        $handler = pcntl_signal_get_handler(SIGTERM);
+        $async = pcntl_async_signals();
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit(42);
+        }
+
+        $status = $this->runWorker(array('--stop-when-empty' => true));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame($pid, pcntl_waitpid($pid, $status));
+        $this->assertSame(42, pcntl_wexitstatus($status));
+        $this->assertSame($handler, pcntl_signal_get_handler(SIGTERM));
+        $this->assertSame($async, pcntl_async_signals());
     }
 
     public function testAReleasedJobIsRetriedInANewChild()
@@ -112,6 +649,40 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame(0, $status, Artisan::output());
         $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
         $this->assertSame(0, $this->app['db']->table('jobs')->count());
+    }
+
+    public function testSynchronousWorkDoesNotReplaceTheReservedJobOutcome()
+    {
+        Bus::dispatch(new LifecycleJob('nested-fail', $this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $runs = $this->telemetry()->table('efficient_queue_job_runs')->get();
+        $this->assertCount(1, $runs);
+        $this->assertSame(LifecycleJob::class, $runs[0]->job_name);
+        $this->assertSame('failed', $runs[0]->status);
+        $this->assertCount(2, $this->outputLines());
+    }
+
+    public function testAnEarlierBeforeJobListenerStillCountsTheReservedAttempt()
+    {
+        $this->app['events']->listen(\Illuminate\Queue\Events\JobProcessing::class, function () {
+            throw new \RuntimeException('Configured listener rejected the queued job.');
+        });
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $status = $this->runWorker(array('--max-jobs' => 1, '--max-time' => 5, '--tries' => 1));
+
+        $this->assertSame(0, $status, Artisan::output());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $this->assertSame('failed', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertCount(0, $this->outputLines());
+        $jobs = $this->app['db']->table('jobs')->get();
+        $this->assertCount(1, $jobs);
+        $this->assertNull($jobs[0]->reserved_at);
+        $this->assertSame(0, (int) $jobs[0]->attempts);
     }
 
     public function testAJobTimeoutIsReportedBeforeTheChildExits()
@@ -224,6 +795,85 @@ class ProcessLifecycleTest extends TestCase
         }
     }
 
+    public function testFailedChildInitializationDoesNotInterruptOtherProcesses()
+    {
+        $this->app->instance(ForkSanitizer::class, new class($this->releasePath, $this->outputPath) implements ForkSanitizer {
+            private $triggerPath;
+            private $outputPath;
+
+            public function __construct($triggerPath, $outputPath)
+            {
+                $this->triggerPath = $triggerPath;
+                $this->outputPath = $outputPath;
+            }
+
+            public function beforeFork($application)
+            {
+            }
+
+            public function afterFork($application, $role)
+            {
+                if (@file_get_contents($this->triggerPath) === $role && @unlink($this->triggerPath)) {
+                    file_put_contents($this->outputPath, $role . '|' . getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
+                    throw new \RuntimeException('Configured child initialization failed.');
+                }
+            }
+        });
+        $this->app['config']->set('efficient-queues.fork_safety.sanitizers', array(ForkSanitizer::class));
+
+        $masterPid = pcntl_fork();
+        $this->assertNotSame(-1, $masterPid);
+        if ($masterPid === 0) {
+            exit($this->runWorker(array('--workers' => 2, '--max-time' => 25)));
+        }
+
+        $status = 0;
+        try {
+            $initial = $this->waitForProcessLayout($masterPid, 2, 8);
+            $this->assertCount(2, $initial['workers']);
+            $this->assertCount(1, $initial['observers']);
+            list($worker, $sibling) = $initial['workers'];
+            list($observer) = $initial['observers'];
+
+            file_put_contents($this->releasePath, 'worker');
+            posix_kill($worker, SIGTERM);
+            $this->assertTrue($this->waitForOutputPrefix('worker|', 5));
+            $failedWorker = (int) $this->parsedOutputLines()['worker'][0][1];
+            $this->assertTrue($this->waitForProcessesToDisappear(array($worker, $failedWorker), 5));
+
+            $afterWorker = $this->waitForReplacement($masterPid, $worker, 2, 8);
+            $this->assertCount(2, $afterWorker['workers']);
+            $this->assertContains($sibling, $afterWorker['workers']);
+            $this->assertSame(array($observer), $afterWorker['observers']);
+
+            file_put_contents($this->releasePath, 'observer');
+            posix_kill($observer, SIGTERM);
+            $this->assertTrue($this->waitForOutputPrefix('observer|', 5));
+            $failedObserver = (int) $this->parsedOutputLines()['observer'][0][1];
+            $this->assertTrue($this->waitForProcessesToDisappear(array($observer, $failedObserver), 5));
+
+            $afterObserver = $this->waitForObserverReplacement($masterPid, $observer, 2, 8);
+            $this->assertCount(1, $afterObserver['observers']);
+            $this->assertNotSame($observer, $afterObserver['observers'][0]);
+            $this->assertSame($afterWorker['workers'], $afterObserver['workers']);
+            $this->assertNoZombieChildren($masterPid);
+
+            posix_kill($masterPid, SIGTERM);
+            $this->assertTrue($this->waitForExit($masterPid, $status, 8));
+            $this->assertTrue(pcntl_wifexited($status));
+            $this->assertSame(0, pcntl_wexitstatus($status));
+            $this->assertTrue($this->waitForProcessesToDisappear(
+                array_merge($afterObserver['workers'], $afterObserver['observers']),
+                5
+            ));
+        } finally {
+            if ($this->processExists($masterPid)) {
+                posix_kill($masterPid, SIGKILL);
+                pcntl_waitpid($masterPid, $status);
+            }
+        }
+    }
+
     public function testSigkillOfTheMasterDoesNotLeaveOrphanedWorkersOrObserver()
     {
         $masterPid = pcntl_fork();
@@ -263,6 +913,49 @@ class ProcessLifecycleTest extends TestCase
 
         foreach ($children as $childPid) {
             $this->assertFileDoesNotExist('/proc/' . $childPid);
+        }
+    }
+
+    public function testAChildWhoseMasterDiesDuringBootDoesNotReserveAJob()
+    {
+        Bus::dispatch(new RecordingJob($this->outputPath));
+        $output = $this->outputPath;
+        $release = $this->releasePath;
+        $this->app['events']->listen(ChildBooting::class, function () use ($output, $release) {
+            file_put_contents($output, 'booting|' . getmypid() . PHP_EOL);
+            $deadline = microtime(true) + 8;
+            while (!is_file($release) && microtime(true) < $deadline) {
+                usleep(10000);
+            }
+        });
+
+        $pid = pcntl_fork();
+        $this->assertNotSame(-1, $pid);
+        if ($pid === 0) {
+            exit($this->runWorker(array('--max-time' => 12)));
+        }
+
+        try {
+            $this->assertTrue($this->waitForOutputPrefix('booting|', 5));
+            $child = (int) explode('|', $this->outputLines()[0])[1];
+            posix_kill($pid, SIGKILL);
+            pcntl_waitpid($pid, $status);
+            touch($release);
+            $this->assertTrue($this->waitForProcessesToDisappear(array($child), 5));
+            $this->assertCount(1, $this->outputLines());
+            $jobs = $this->app['db']->table('jobs')->get();
+            $this->assertCount(1, $jobs);
+            $this->assertNull($jobs[0]->reserved_at);
+            $this->assertSame(0, (int) $jobs[0]->attempts);
+        } finally {
+            @touch($release);
+            if (!empty($child) && $this->processExists($child)) {
+                posix_kill($child, SIGKILL);
+            }
+            if ($this->processExists($pid)) {
+                posix_kill($pid, SIGKILL);
+                pcntl_waitpid($pid, $status);
+            }
         }
     }
 
@@ -335,6 +1028,57 @@ class ProcessLifecycleTest extends TestCase
         $this->assertSame($masterPid, $reaped, 'The master did not stop within eight seconds.');
         $this->assertTrue(pcntl_wifexited($waitStatus));
         $this->assertSame(0, pcntl_wexitstatus($waitStatus));
+    }
+
+    public function testDynamicJobCapLetsALaterPoolRunWhenTheFirstIsEmpty()
+    {
+        $this->configureTwoDynamicPools();
+        Bus::dispatch((new RecordingJob($this->outputPath))->onQueue('beta'));
+
+        $this->assertSame(0, $this->runWorker(array('--max-jobs' => 1, '--max-time' => 6)), Artisan::output());
+        $this->assertCount(1, $this->outputLines());
+        $this->assertSame('beta', $this->telemetry()->table('efficient_queue_job_runs')->value('pool_name'));
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testDynamicJobCapDoesNotReserveASecondJobWhenBothPoolsHaveWork()
+    {
+        $this->configureTwoDynamicPools();
+        Bus::dispatch((new RecordingJob($this->outputPath))->onQueue('alpha'));
+        Bus::dispatch((new RecordingJob($this->outputPath))->onQueue('beta'));
+
+        $this->assertSame(0, $this->runWorker(array('--max-jobs' => 1, '--max-time' => 6)), Artisan::output());
+        $this->assertCount(1, $this->outputLines());
+        $remaining = $this->app['db']->table('jobs')->get();
+        $this->assertCount(1, $remaining);
+        $this->assertNull($remaining[0]->reserved_at);
+        $this->assertSame(0, (int) $remaining[0]->attempts);
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    public function testDynamicJobCapKeepsTheNativeTimeoutAndDoesNotAcknowledgeInterruptedWork()
+    {
+        $this->configureTwoDynamicPools();
+        Bus::dispatch((new LifecycleJob('slow', $this->outputPath, 3))->onQueue('beta'));
+
+        $this->assertSame(0, $this->runWorker(array(
+            '--max-jobs' => 1, '--max-time' => 7, '--timeout' => 1, '--tries' => 2,
+        )), Artisan::output());
+        $this->assertSame('timed_out', $this->telemetry()->table('efficient_queue_job_runs')->value('status'));
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $job = $this->app['db']->table('jobs')->first();
+        $this->assertNotNull($job);
+        $this->assertNotNull($job->reserved_at);
+        $this->assertSame(1, (int) $job->attempts);
+    }
+
+    private function configureTwoDynamicPools()
+    {
+        $this->configureDynamicPools(array(
+            array('name' => 'alpha', 'connection' => 'database', 'queue' => 'alpha', 'workers' => 1),
+            array('name' => 'beta', 'connection' => 'database', 'queue' => 'beta', 'workers' => 1),
+        ));
     }
 
     public function testDynamicPoolsProcessIsolatedQueuesUnderOneMaster()
@@ -655,7 +1399,9 @@ class ProcessLifecycleTest extends TestCase
         $layout = array('workers' => array(), 'observers' => array(), 'other' => array());
         $childrenPath = '/proc/' . $masterPid . '/task/' . $masterPid . '/children';
         $contents = @file_get_contents($childrenPath);
-        $children = $contents === false ? array() : preg_split('/\s+/', trim($contents), -1, PREG_SPLIT_NO_EMPTY);
+        $children = $contents === false
+            ? $this->childrenFromStatus($masterPid)
+            : preg_split('/\s+/', trim($contents), -1, PREG_SPLIT_NO_EMPTY);
 
         foreach ($children as $childPid) {
             $childPid = (int) $childPid;
@@ -674,6 +1420,19 @@ class ProcessLifecycleTest extends TestCase
         sort($layout['observers']);
 
         return $layout;
+    }
+
+    private function childrenFromStatus($masterPid)
+    {
+        $children = array();
+        foreach (glob('/proc/[0-9]*/status') as $path) {
+            $status = (string) @file_get_contents($path);
+            if (preg_match('/^PPid:\s+' . (int) $masterPid . '$/m', $status)) {
+                $children[] = (int) basename(dirname($path));
+            }
+        }
+
+        return $children;
     }
 
     private function assertNoZombieChildren($masterPid)

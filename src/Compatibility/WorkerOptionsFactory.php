@@ -21,8 +21,8 @@ class WorkerOptionsFactory
             'maxTries' => $options->integer('tries', 1),
             'force' => $options->bool('force'),
             'stopWhenEmpty' => $options->bool('stop_when_empty'),
-            'stopWhenEmptyFor' => $options->integer('stop_when_empty_for'),
-            'maxJobs' => 0,
+            'stopWhenEmptyFor' => 0, // The master tracks consecutive empty observations across slots.
+            'maxJobs' => 1,
             'maxTime' => 0,
         );
 
