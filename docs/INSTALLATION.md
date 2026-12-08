@@ -58,7 +58,7 @@ Use a separate staging deployment or local application with its own queue backen
 
 ### Static queue
 
-In the isolated application's configuration, leave `pools.resolver` unset. Put one representative job on the isolated Redis queue and run one slot:
+In the isolated application's configuration, leave `pools.resolver` unset. Put one representative job on the isolated Redis queue and run one slot. Use a repeatable job that can finish before the backend can make it visible again through `retry_after` or its visibility timeout. Laravel's one-shot path does not arm the worker's `--timeout` alarm.
 
 ```bash
 php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --once --json
@@ -125,8 +125,9 @@ In a non-interactive production deployment, Laravel requires `--force` on `migra
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
 | `--max-jobs`, `--max-time` | Global across the master. |
-| `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. |
-| `--sleep`, `--rest` | Native empty sleep and master-side replacement delay. |
+| `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
+| `--sleep` | Native empty-queue sleep. After every slot confirms empty in timed empty mode, the master schedules the next probes using `--sleep` with a 100 ms minimum. |
+| `--rest` | Master-side slot replacement delay. Confirmed-empty timed reprobes use the `--sleep` schedule above. |
 | `--workers` | New internal concurrency. |
 | `--json` | New newline-delimited events. |
 

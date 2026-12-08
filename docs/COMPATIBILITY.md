@@ -15,13 +15,13 @@
 | Historical, currently unverified | 10 | 8.1 | Composer blocked dependency resolution. |
 | Historical, currently unverified | 11 | 8.2 | Composer blocked dependency resolution. |
 
-Historical coverage applies to Laravel releases past upstream security support. The blocked smoke tests did not run. These results are from the [CI run on the reviewed code](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47761176262). The smoke tests boot the service provider, check command registration and worker options, and use real forks to check backoff after a lost connection. See [Laravel's support policy](https://laravel.com/docs/13.x/releases#support-policy) and the [historical support dates](https://laravel.com/docs/10.x/releases#support-policy).
+Historical coverage applies to Laravel releases past upstream security support. The blocked smoke tests did not run. The table records [CI run 47909390687](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47909390687) for commit `eb4e112adc9bde82f692eca4c93b49555de7e687`. The package suite and the Redis, process, and cgroup fault suite also passed in that run. The smoke tests boot the service provider, check command registration and worker options, and use real forks to check backoff after a lost connection. See [Laravel's support policy](https://laravel.com/docs/13.x/releases#support-policy) and the [historical support dates](https://laravel.com/docs/10.x/releases#support-policy).
 
 The [Composer constraints](../composer.json) still admit the older Illuminate components. The package source parses on PHP 7.1. For a new deployment, use a patched Laravel 12 or 13 release and choose PHP according to that framework version's requirements.
 
 ### Why Laravel 9–11 are unverified
 
-Composer's security policy excludes the available full-framework versions, including Laravel 9.52.24, 10.50.5, and 11.57.2. The [dependency failure in CI](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47761176262) happens before Artisan starts. For example, [GHSA-c25c-x5r7-2v5m](https://github.com/advisories/GHSA-c25c-x5r7-2v5m) has upstream fixes in Laravel 12 and 13.
+Composer's security policy excludes the available full-framework versions, including Laravel 9.52.24, 10.50.5, and 11.57.2. The [dependency failure in CI](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47909390687) happens before Artisan starts. For example, [GHSA-c25c-x5r7-2v5m](https://github.com/advisories/GHSA-c25c-x5r7-2v5m) has upstream fixes in Laravel 12 and 13.
 
 Keep Composer's checks enabled. Upgrade the application to a maintained Laravel release, or evaluate a maintained backport for your exact stack and verify its provenance, dependency audit, and queue behavior in staging. Isolated Illuminate 10 and 11 components passed a worker-options check, which covers only that piece of the runtime.
 

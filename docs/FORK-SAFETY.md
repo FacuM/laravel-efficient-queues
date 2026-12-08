@@ -89,6 +89,8 @@ $this->app->singleton(\App\Queue\RoutingTable::class, function () {
 Warm that binding before the fork. Jobs should resolve or inject the same `App\Queue\RoutingTable` class to reuse the warmed instance inherited by the child.
 
 ```php
+namespace App\Queue;
+
 class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloader
 {
     public function preload($application)
@@ -98,7 +100,7 @@ class RoutingTablePreloader implements \FacuM\EfficientQueues\Contracts\Preloade
 }
 ```
 
-Register the preloader class under `preload.preloaders` in `config/efficient-queues.php`. The constructor and `warm()` should use local data, such as an in-memory configuration array. Leave database, cache, or HTTP connections to the child.
+Add `\App\Queue\RoutingTablePreloader::class` to the `preload.preloaders` array in `config/efficient-queues.php`. The constructor and `warm()` should use local data, such as an in-memory configuration array. Leave database, cache, or HTTP connections to the child.
 
 ## Preloader checklist
 

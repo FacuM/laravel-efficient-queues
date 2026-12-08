@@ -21,7 +21,7 @@ php artisan migrate
 php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --once --json
 ```
 
-Queue a representative job before the canary. Check the startup output, confirm the job completed, and verify it was acknowledged before increasing capacity. See [Installation](docs/INSTALLATION.md) for telemetry configuration, provider registration and rollback.
+Queue a repeatable job that will finish before the backend's `retry_after` or visibility timeout. The one-shot command does not arm the worker's `--timeout` alarm. Check the startup output, confirm the job completed, and verify it was acknowledged before increasing capacity. See [Installation](docs/INSTALLATION.md) for telemetry configuration, provider registration and rollback.
 
 Once the canary passes, give each static pool one process-manager entry. This command runs 16 slots under one master:
 
