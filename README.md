@@ -18,10 +18,15 @@ composer config repositories.efficient-queues vcs https://github.com/FacuM/larav
 composer require facum/laravel-efficient-queues:0.2.0
 php artisan vendor:publish --tag=efficient-queues-config
 php artisan migrate
+```
+
+Enqueue one short, repeatable job on the isolated Redis queue `efficient-queues-smoke`. Choose a job that finishes before the backend's `retry_after` or visibility timeout. The one-shot command does not arm the worker's `--timeout` alarm. Then run the canary:
+
+```bash
 php artisan queue:cow-work redis --queue=efficient-queues-smoke --workers=1 --once --json
 ```
 
-Queue a repeatable job that will finish before the backend's `retry_after` or visibility timeout. The one-shot command does not arm the worker's `--timeout` alarm. Check the startup output, confirm the job completed, and verify it was acknowledged before increasing capacity. See [Installation](docs/INSTALLATION.md) for telemetry configuration, provider registration and rollback.
+Check the startup output and confirm the job completed. Verify that Redis has no ready or reserved copy of the job before increasing capacity. See [Installation](docs/INSTALLATION.md) for telemetry configuration, provider registration and rollback.
 
 Once the canary passes, give each static pool one process-manager entry. This command runs 16 slots under one master:
 

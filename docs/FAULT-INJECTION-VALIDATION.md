@@ -263,6 +263,14 @@ Both implementations kept unrelated work consistent and retried the killed job e
 
 The kernel chooses an OOM victim; process-local survival is not guaranteed if `memory.oom.group=1`, a platform policy kills the whole cgroup, or the master is selected instead. This run explicitly observed `oom_group_kill 0` and one allocating-child kill. Production deployments should put independent pools in suitable cgroups and externally supervise the master.
 
+GitHub Actions on `7d05e7b` also observed multiple victims at the same 512 MiB limit, with `memory.oom.group=0` and `oom_group_kill=0`:
+
+- The [first PR run](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966367536/job/147141095100) recorded four OOM victims and lost the COW master. The snapshot no longer showed the master, observer, or slots.
+- The [push run](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966358260/job/147141064626) passed the COW scenario. The native Laravel scenario recorded two OOM victims and had one worker left.
+- The [PR rerun](https://github.com/FacuM/laravel-efficient-queues/actions/runs/47966367536/job/147142685901) passed both scenarios with one OOM victim each.
+
+The counters and process snapshots do not identify the victim order or explain the extra kills. Use an external supervisor so the master can restart after a loss.
+
 ### 8. Master death, graceful shutdown, and PID 1
 
 `ProcessLifecycleTest::testSigkillOfTheMasterDoesNotLeaveOrphanedWorkersOrObserver` performs a real Linux fork test:
