@@ -2,6 +2,7 @@
 
 namespace FacuM\EfficientQueues\Tests\Integration;
 
+use FacuM\EfficientQueues\Console\CommandOptions;
 use FacuM\EfficientQueues\Events\MasterStopping;
 use FacuM\EfficientQueues\Ipc\IpcChannel;
 use FacuM\EfficientQueues\Process\CowMaster;
@@ -11,6 +12,45 @@ use FacuM\EfficientQueues\Tests\TestCase;
 
 class ObserverRestartTest extends TestCase
 {
+    public function testWorkerSlotWaitsForAnEmptyBaselineBeforeTheStartupDeadline()
+    {
+        $master = $this->app->make(CowMaster::class);
+        $state = new \ReflectionClass(CowMaster::class);
+        $properties = array(
+            'masterId' => 'restart-startup-test',
+            'options' => new CommandOptions(array('connection' => 'sync', 'queue' => 'default', 'once' => true)),
+            // Keep the assertion independent of how long the test runner is descheduled.
+            'restartBaselineDeadline' => INF,
+        );
+        foreach ($properties as $name => $value) {
+            $property = $state->getProperty($name);
+            $property->setAccessible(true);
+            $property->setValue($master, $value);
+        }
+
+        $slots = $state->getProperty('slots');
+        $slots->setAccessible(true);
+        $ensureSlots = $state->getMethod('ensureSlots');
+        $ensureSlots->setAccessible(true);
+        $receive = $state->getMethod('handleObserverEvents');
+        $receive->setAccessible(true);
+        $cleanup = $state->getMethod('terminateRemainingChildren');
+        $cleanup->setAccessible(true);
+
+        try {
+            $ensureSlots->invoke($master);
+            $this->assertCount(0, $slots->getValue($master));
+
+            $receive->invoke($master, array(
+                array('type' => 'restart_baseline', 'payload' => array('value' => null)),
+            ));
+            $ensureSlots->invoke($master);
+            $this->assertCount(1, $slots->getValue($master));
+        } finally {
+            $cleanup->invoke($master);
+        }
+    }
+
     public function testReplacementObserverDoesNotRestartForAPreviouslySeenMarker()
     {
         $master = $this->app->make(CowMaster::class);

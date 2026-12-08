@@ -126,8 +126,8 @@ In a non-interactive production deployment, Laravel requires `--force` on `migra
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
 | `--max-jobs`, `--max-time` | Global across the master. |
 | `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
-| `--sleep` | Native empty-queue sleep. After every slot confirms empty in timed empty mode, the master schedules the next probes using `--sleep` with a 100 ms minimum. |
-| `--rest` | Master-side slot replacement delay. Confirmed-empty timed reprobes use the `--sleep` schedule above. |
+| `--sleep` | Native empty-queue sleep. While the timed empty interval is open, once every slot confirms empty the master schedules the next probes using `--sleep` with a 100 ms minimum. |
+| `--rest` | Master-side slot replacement delay. The timed reprobe schedule above overrides this delay. A slot whose earlier probe expires at the deadline can still wait for its normal replacement delay. |
 | `--workers` | New internal concurrency. |
 | `--json` | New newline-delimited events. |
 

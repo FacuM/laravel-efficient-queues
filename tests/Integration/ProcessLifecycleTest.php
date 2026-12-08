@@ -362,42 +362,34 @@ class ProcessLifecycleTest extends TestCase
         $this->app['config']->set('cache.stores.file.path', $this->outputPath . '.cache');
         $observerPids = $this->outputPath . '.restart-observer';
         $baselineRead = $this->outputPath . '.restart-baseline-read';
-        $earlyWorker = $this->outputPath . '.early-worker';
-        if (!$invalidFirstRead) {
-            $this->app['events']->listen(ObserverBooting::class, function () use ($baselineRead) {
-                usleep(650000);
-                touch($baselineRead);
-            });
-            $this->app['events']->listen(ChildBooting::class, function () use ($baselineRead, $earlyWorker) {
-                if (!is_file($baselineRead)) {
-                    touch($earlyWorker);
+        $this->app['events']->listen(ObserverBooting::class, function () use (
+            $observerPids, $baselineRead, $invalidFirstRead
+        ) {
+            file_put_contents($observerPids, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
+            $this->app->instance('cache', new class($this->app['cache'], $baselineRead, $invalidFirstRead) {
+                private $cache;
+                private $baselineRead;
+                private $invalidFirstRead;
+
+                public function __construct($cache, $baselineRead, $invalidFirstRead)
+                {
+                    $this->cache = $cache;
+                    $this->baselineRead = $baselineRead;
+                    $this->invalidFirstRead = $invalidFirstRead;
+                }
+
+                public function get($key)
+                {
+                    $value = $this->cache->get($key);
+                    if ($value === null) {
+                        touch($this->baselineRead);
+                        return $this->invalidFirstRead ? new \stdClass() : null;
+                    }
+
+                    return $value;
                 }
             });
-        } else {
-            $this->app['events']->listen(ObserverBooting::class, function () use ($observerPids, $baselineRead) {
-                file_put_contents($observerPids, getmypid() . PHP_EOL, FILE_APPEND | LOCK_EX);
-                $this->app->instance('cache', new class($this->app['cache'], $baselineRead) {
-                    private $cache;
-                    private $baselineRead;
-                    public function __construct($cache, $baselineRead)
-                    {
-                        $this->cache = $cache;
-                        $this->baselineRead = $baselineRead;
-                    }
-
-                    public function get($key)
-                    {
-                        $value = $this->cache->get($key);
-                        if ($value === null) {
-                            touch($this->baselineRead);
-                            return new \stdClass();
-                        }
-
-                        return $value;
-                    }
-                });
-            });
-        }
+        });
         Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
 
         $pid = pcntl_fork();
@@ -409,10 +401,13 @@ class ProcessLifecycleTest extends TestCase
         $status = 0;
         try {
             $this->assertTrue($this->waitForOutputPrefix('started|', 5));
+            // Even if slots start through the fallback, write the marker after the observer's empty read.
+            $deadline = microtime(true) + 5;
+            while (!is_file($baselineRead) && microtime(true) < $deadline) {
+                usleep(20000);
+            }
             $this->assertFileExists($baselineRead);
-            $this->assertFileDoesNotExist($earlyWorker, 'A worker started before the observer could establish its baseline.');
             $this->assertSame(0, Artisan::call('queue:restart'));
-            usleep(1200000);
             touch($this->releasePath);
             $this->assertTrue($this->waitForExit($pid, $status, 8));
             $this->assertSame(0, pcntl_wexitstatus($status));
@@ -428,7 +423,6 @@ class ProcessLifecycleTest extends TestCase
             }
             @unlink($observerPids);
             @unlink($baselineRead);
-            @unlink($earlyWorker);
         }
     }
 
