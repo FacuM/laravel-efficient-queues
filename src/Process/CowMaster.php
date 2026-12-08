@@ -59,6 +59,7 @@ class CowMaster
     private $startedAt;
     private $dynamicPools = false;
     private $desiredPools = array();
+    private $lastScheduledPool;
 
     public function __construct(
         $application,
@@ -178,7 +179,14 @@ class CowMaster
 
     private function ensureDynamicSlots()
     {
-        foreach ($this->desiredPools as $pool) {
+        $pools = $this->desiredPools;
+        $limited = $this->options->integer('max_jobs') > 0;
+        if ($limited && isset($pools[$this->lastScheduledPool])) {
+            $offset = array_search($this->lastScheduledPool, array_column($pools, 'name'), true) + 1;
+            $pools = array_merge(array_slice($pools, $offset), array_slice($pools, 0, $offset));
+        }
+
+        foreach ($pools as $pool) {
             $poolOptions = $this->options
                 ->with('name', $pool['name'])
                 ->with('connection', $pool['connection'])
@@ -191,8 +199,9 @@ class CowMaster
                     continue;
                 }
                 if (!$this->hasReservationCapacity()) {
-                    continue;
+                    return;
                 }
+                $this->lastScheduledPool = $pool['name'];
                 $this->spawnWorker($pool['name'], $slot, $poolOptions);
                 if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->pauseSignal === SIGUSR2) {
                     return;

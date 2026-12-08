@@ -96,7 +96,11 @@ class WorkerChildRunner
                 return 0;
             }
 
-            $workerOptions = $this->optionsFactory->make($commandOptions);
+            // A capped dynamic slot holds a reservation permit until it exits or starts a job.
+            $yieldWhenEmpty = $pool !== null && $commandOptions->integer('max_jobs') > 0;
+            $workerOptions = $this->optionsFactory->make($yieldWhenEmpty
+                ? $commandOptions->with('stop_when_empty', true)
+                : $commandOptions);
             if ($commandOptions->bool('stop_when_empty') && !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
                 $state['restart_marker'] = QueueRestartMarker::read($this->application);
             }
@@ -117,8 +121,9 @@ class WorkerChildRunner
                     }
                 }
                 $channel->send('worker_once_outcome', array('outcome' => $outcome));
-            } elseif ($commandOptions->bool('stop_when_empty') && !property_exists($workerOptions, 'stopWhenEmpty')) {
-                $status = $this->runLegacyProbe($worker, $commandOptions, $workerOptions);
+            } elseif (($commandOptions->bool('stop_when_empty') || $yieldWhenEmpty) &&
+                !property_exists($workerOptions, 'stopWhenEmpty')) {
+                $status = $this->runLegacyProbe($worker, $commandOptions, $workerOptions, $yieldWhenEmpty);
             } else {
                 $status = $worker->daemon(
                     $commandOptions->get('connection'),
@@ -177,10 +182,10 @@ class WorkerChildRunner
         }
     }
 
-    private function runLegacyProbe($worker, CommandOptions $options, $workerOptions)
+    private function runLegacyProbe($worker, CommandOptions $options, $workerOptions, $yieldWhenEmpty)
     {
         // Laravel 5.5 has no stop-when-empty option. Run one iteration using its native worker hooks.
-        $iteration = function ($connection, $queue, $options) {
+        $iteration = function ($connection, $queue, $options) use ($yieldWhenEmpty) {
             $this->listenForSignals();
             if (!$this->daemonShouldRun($options, $connection, $queue)) {
                 $this->sleep(max(1, $options->sleep));
@@ -200,6 +205,8 @@ class WorkerChildRunner
             try {
                 if ($job !== null) {
                     $this->runJob($job, $connection, $options);
+                } elseif ($yieldWhenEmpty) {
+                    $this->sleep($options->sleep);
                 }
             } finally {
                 pcntl_alarm(0);
