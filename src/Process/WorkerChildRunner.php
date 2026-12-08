@@ -61,10 +61,12 @@ class WorkerChildRunner
 
         $this->registerFatalReporter($channel, $masterId, $slot, $state);
         $worker = null;
+        // A capped dynamic slot holds a reservation permit until it exits or starts a job.
+        $yieldWhenEmpty = $pool !== null && $commandOptions->integer('max_jobs') > 0;
 
         try {
             $worker = $this->application->make('queue.worker');
-            if ($commandOptions->bool('once') || $commandOptions->bool('stop_when_empty')) {
+            if ($commandOptions->bool('once') || $commandOptions->bool('stop_when_empty') || $yieldWhenEmpty) {
                 $state['queue_probe'] = new WorkerQueueProbe(
                     $this->application,
                     $worker->getManager(),
@@ -96,8 +98,6 @@ class WorkerChildRunner
                 return 0;
             }
 
-            // A capped dynamic slot holds a reservation permit until it exits or starts a job.
-            $yieldWhenEmpty = $pool !== null && $commandOptions->integer('max_jobs') > 0;
             $workerOptions = $this->optionsFactory->make($yieldWhenEmpty
                 ? $commandOptions->with('stop_when_empty', true)
                 : $commandOptions);
@@ -143,8 +143,8 @@ class WorkerChildRunner
                 $state
             );
 
-            if (!$connectionLost && $commandOptions->bool('stop_when_empty')) {
-                $this->reportEmptyProbe($channel, $masterId, $slot, $state);
+            if (!$connectionLost) {
+                $this->reportQueueProbe($channel, $masterId, $slot, $commandOptions, $state);
             }
 
             $exitStatus = $connectionLost
@@ -255,8 +255,8 @@ class WorkerChildRunner
                     $options,
                     $state
                 );
-                if (!$connectionLost && $options->bool('stop_when_empty')) {
-                    $this->reportEmptyProbe($channel, $masterId, $slot, $state);
+                if (!$connectionLost) {
+                    $this->reportQueueProbe($channel, $masterId, $slot, $options, $state);
                 }
             });
         }
@@ -365,14 +365,18 @@ class WorkerChildRunner
         }
     }
 
-    private function reportEmptyProbe(IpcChannel $channel, $masterId, $slot, array &$state)
+    private function reportQueueProbe(IpcChannel $channel, $masterId, $slot, CommandOptions $options, array &$state)
     {
-        if ($state['empty_reported']) {
+        $probe = $state['queue_probe'];
+        $checkEmpty = $options->bool('stop_when_empty');
+        if (!$probe || $state['empty_reported'] || ($options->bool('once') && !$checkEmpty)) {
             return;
         }
-        $probe = $state['queue_probe'];
         if ($probe->outcome() === 'error') {
             $state['empty_reported'] = $channel->send('worker_read_failed');
+            return;
+        }
+        if (!$checkEmpty) {
             return;
         }
         $startedAt = $probe->emptySince();

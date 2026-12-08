@@ -101,7 +101,12 @@ class CowMaster
         $masterPid = getmypid();
         $this->installSignalHandlers();
         try {
-            $this->restartBaselineDeadline = microtime(true) + self::RESTART_BASELINE_WAIT_SECONDS;
+            $now = microtime(true);
+            $this->restartBaselineDeadline = $now + self::RESTART_BASELINE_WAIT_SECONDS;
+            $maximumTime = $options->integer('max_time');
+            if ($maximumTime > 0 && $this->restartBaselineDeadline >= $this->startedAt + $maximumTime) {
+                $this->restartBaselineDeadline = $now;
+            }
             $this->spawnObserver();
             $this->emitMasterStarted();
 

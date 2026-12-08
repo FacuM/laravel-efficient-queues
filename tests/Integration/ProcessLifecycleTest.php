@@ -429,14 +429,7 @@ class ProcessLifecycleTest extends TestCase
 
     public function testWorkersServeDuringControlCacheOutageAndSigtermStillDrains()
     {
-        $this->app['events']->listen(ObserverBooting::class, function () {
-            $this->app->instance('cache', new class {
-                public function get($key)
-                {
-                    throw new \RuntimeException('Control cache temporarily unavailable.');
-                }
-            });
-        });
+        $this->simulateControlCacheOutage();
         Bus::dispatch(new BlockingJob($this->outputPath, $this->releasePath));
         $master = pcntl_fork();
         $this->assertNotSame(-1, $master);
@@ -459,6 +452,29 @@ class ProcessLifecycleTest extends TestCase
                 pcntl_waitpid($master, $status);
             }
         }
+    }
+
+    public function testShortMaximumTimeLeavesTimeToWorkDuringControlCacheOutage()
+    {
+        $this->simulateControlCacheOutage();
+        Bus::dispatch(new RecordingJob($this->outputPath));
+
+        $this->assertSame(0, $this->runWorker(array('--max-time' => 1)), Artisan::output());
+        $this->assertCount(1, $this->outputLines());
+        $this->assertSame(0, $this->app['db']->table('jobs')->count());
+        $this->assertSame('max_time', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+    }
+
+    private function simulateControlCacheOutage()
+    {
+        $this->app['events']->listen(ObserverBooting::class, function () {
+            $this->app->instance('cache', new class {
+                public function get($key)
+                {
+                    throw new \RuntimeException('Control cache temporarily unavailable.');
+                }
+            });
+        });
     }
 
     public function testControlBaselineSurvivesCacheEvictionAndObserverReplacement()
