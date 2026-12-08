@@ -101,7 +101,7 @@ class WorkerChildRunner
             $workerOptions = $this->optionsFactory->make($yieldWhenEmpty
                 ? $commandOptions->with('stop_when_empty', true)
                 : $commandOptions);
-            if ($commandOptions->bool('stop_when_empty') && !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
+            if (($commandOptions->bool('stop_when_empty') || $yieldWhenEmpty) && !class_exists('Illuminate\\Queue\\WorkerStopReason')) {
                 $state['restart_marker'] = QueueRestartMarker::read($this->application);
             }
             if ($commandOptions->bool('once')) {
@@ -376,12 +376,9 @@ class WorkerChildRunner
             $state['empty_reported'] = $channel->send('worker_read_failed');
             return;
         }
-        if (!$checkEmpty) {
-            return;
-        }
         $startedAt = $probe->emptySince();
         if ($state['started'] || $state['stopped_for_empty'] === false ||
-            ($startedAt === null && !$probe->customPopReturnedNull())) {
+            ($startedAt === null && (!$checkEmpty || !$probe->customPopReturnedNull()))) {
             return;
         }
 

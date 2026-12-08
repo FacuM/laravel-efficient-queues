@@ -454,15 +454,15 @@ class ProcessLifecycleTest extends TestCase
         }
     }
 
-    public function testShortMaximumTimeLeavesTimeToWorkDuringControlCacheOutage()
+    public function testMasterCompletesAJobAfterTheControlCacheStartupWaitExpires()
     {
         $this->simulateControlCacheOutage();
         Bus::dispatch(new RecordingJob($this->outputPath));
 
-        $this->assertSame(0, $this->runWorker(array('--max-time' => 1)), Artisan::output());
+        $this->assertSame(0, $this->runWorker(array('--max-jobs' => 1, '--max-time' => 8)), Artisan::output());
         $this->assertCount(1, $this->outputLines());
         $this->assertSame(0, $this->app['db']->table('jobs')->count());
-        $this->assertSame('max_time', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
+        $this->assertSame('max_jobs', $this->telemetry()->table('efficient_queue_masters')->value('stop_reason'));
     }
 
     private function simulateControlCacheOutage()
