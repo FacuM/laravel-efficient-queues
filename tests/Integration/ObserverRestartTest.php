@@ -64,6 +64,10 @@ class ObserverRestartTest extends TestCase
         $receive->invoke($master, array(
             array('type' => 'restart_baseline', 'payload' => array('value' => 11)),
             array('type' => 'restart_baseline', 'payload' => array('value' => null)),
+        ));
+        $this->assertSame(array(), $stops);
+
+        $receive->invoke($master, array(
             array('type' => 'restart_requested', 'payload' => array('current' => 11)),
         ));
         $this->assertSame(array(), $stops);
