@@ -20,6 +20,7 @@ use FacuM\EfficientQueues\Support\Identifiers;
 class CowMaster
 {
     private const RESTART_BASELINE_WAIT_SECONDS = 1;
+    private const CAPPED_EMPTY_RETRY_SECONDS = 0.1;
 
     private $application;
     private $requirements;
@@ -31,6 +32,7 @@ class CowMaster
     private $slots = array();
     private $generations = array();
     private $nextSpawnAt = array();
+    private $cappedEmptyRetryAt = array();
     private $connectionFailures = array();
     private $observer;
     private $observerRestartAt = 0;
@@ -84,7 +86,7 @@ class CowMaster
         $this->options = $options;
         $this->dynamicPools = (bool) $this->application['config']->get('efficient-queues.pools.resolver');
         $this->reporter = $reporter;
-        $this->startedAt = microtime(true);
+        $this->startedAt = $this->clock->microtime();
         $this->masterId = Identifiers::random();
         $this->setProcessTitle('efficient-queue: master');
         $this->dispatch(new ZygotePreparing($this->masterId));
@@ -101,12 +103,7 @@ class CowMaster
         $masterPid = getmypid();
         $this->installSignalHandlers();
         try {
-            $now = microtime(true);
-            $this->restartBaselineDeadline = $now + self::RESTART_BASELINE_WAIT_SECONDS;
-            $maximumTime = $options->integer('max_time');
-            if ($maximumTime > 0 && $this->restartBaselineDeadline >= $this->startedAt + $maximumTime) {
-                $this->restartBaselineDeadline = $now;
-            }
+            $this->restartBaselineDeadline = $this->initialRestartBaselineDeadline($this->clock->microtime());
             $this->spawnObserver();
             $this->emitMasterStarted();
 
@@ -137,6 +134,17 @@ class CowMaster
         return $this->shutdownReason === 'fatal' ? 1 : 0;
     }
 
+    private function initialRestartBaselineDeadline($now)
+    {
+        $deadline = $now + self::RESTART_BASELINE_WAIT_SECONDS;
+        $maximumTime = $this->options->integer('max_time');
+        if ($maximumTime > 0 && $deadline >= $this->startedAt + $maximumTime) {
+            return $now;
+        }
+
+        return $deadline;
+    }
+
     private function ensureSlots()
     {
         if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->paused ||
@@ -145,7 +153,7 @@ class CowMaster
         }
 
         if ($this->restartBaselineDeadline !== null) {
-            if (!$this->hasRestartBaseline && microtime(true) < $this->restartBaselineDeadline) {
+            if (!$this->hasRestartBaseline && $this->clock->microtime() < $this->restartBaselineDeadline) {
                 return;
             }
             $this->restartBaselineDeadline = null;
@@ -200,12 +208,14 @@ class CowMaster
 
             for ($slot = 1; $slot <= $pool['workers']; $slot++) {
                 $slotKey = $this->slotKey($pool['name'], $slot);
-                if ($this->slotExists($slotKey) || microtime(true) < $this->spawnTime($slotKey)) {
+                $retryAt = max($this->spawnTime($slotKey), $this->cappedEmptyRetryAt[$slotKey] ?? 0);
+                if ($this->slotExists($slotKey) || $this->clock->microtime() < $retryAt) {
                     continue;
                 }
                 if (!$this->hasReservationCapacity()) {
                     return;
                 }
+                unset($this->cappedEmptyRetryAt[$slotKey]);
                 $this->lastScheduledPool = $pool['name'];
                 $this->spawnWorker($pool['name'], $slot, $poolOptions);
                 if ($this->shutdownRequested || $this->shutdownSignal !== null || $this->pauseSignal === SIGUSR2) {
@@ -469,6 +479,14 @@ class CowMaster
             $next[$pool['name']] = $pool;
         }
 
+        foreach ($this->desiredPools as $name => $previous) {
+            $desired = $next[$name] ?? null;
+            $retained = $desired && $desired['connection'] === $previous['connection'] &&
+                $desired['queue'] === $previous['queue'] ? $desired['workers'] : 0;
+            for ($number = $retained + 1; $number <= $previous['workers']; $number++) {
+                unset($this->cappedEmptyRetryAt[$this->slotKey($name, $number)]);
+            }
+        }
         $this->desiredPools = $next;
 
         foreach ($this->slots as $pid => &$slot) {
@@ -603,7 +621,13 @@ class CowMaster
                 ));
             }
         }
-        $this->nextSpawnAt[$slot['key']] = microtime(true) + $restartDelay;
+        $now = $this->clock->microtime();
+        $this->nextSpawnAt[$slot['key']] = $now + $restartDelay;
+        if ($this->dynamicPools && $this->options->integer('max_jobs') > 0 && !$needsBackoff &&
+            !$this->shutdownRequested && !$this->paused && $this->pauseSignal === null &&
+            !$slot['retiring'] && !$slot['started'] && $exitCode === 0 && $slot['empty_probe_at'] !== null) {
+            $this->cappedEmptyRetryAt[$slot['key']] = $now + self::CAPPED_EMPTY_RETRY_SECONDS;
+        }
         $this->forward($this->event('worker_exited', array(
             'master_id' => $this->masterId,
             'worker_id' => $slot['worker_id'],
@@ -717,7 +741,7 @@ class CowMaster
     private function applyLimits()
     {
         $maximumTime = $this->options->integer('max_time');
-        if ($maximumTime > 0 && (microtime(true) - $this->startedAt) >= $maximumTime) {
+        if ($maximumTime > 0 && ($this->clock->microtime() - $this->startedAt) >= $maximumTime) {
             $this->requestShutdown('max_time');
         }
 

@@ -410,7 +410,9 @@ class CompatibilitySmokeTest extends TestCase
         $output = $kernel->output();
         $this->assertSame(0, $status, $output);
         $this->assertSame(1, preg_match_all('/"type":"worker_spawned"[^\n]+"pool":"failing"/', $output), $output);
-        $this->assertGreaterThanOrEqual(2, preg_match_all('/"type":"worker_spawned"[^\n]+"pool":"idle"/', $output), $output);
+        $idleStarts = preg_match_all('/"type":"worker_spawned"[^\n]+"pool":"idle"/', $output);
+        $this->assertGreaterThanOrEqual(2, $idleStarts, $output);
+        $this->assertLessThanOrEqual(31, $idleStarts, $output);
         $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
     }
 
