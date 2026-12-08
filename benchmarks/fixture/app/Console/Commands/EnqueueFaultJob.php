@@ -13,7 +13,7 @@ class EnqueueFaultJob extends Command
     public function handle(): int
     {
         $mode = (string) $this->argument('mode');
-        $allowed = ['success', 'delay', 'sigkill-once', 'php-oom-once', 'kernel-oom-once'];
+        $allowed = ['success', 'delay', 'sigkill-once', 'php-oom-once', 'kernel-oom-once', 'master-loss-once'];
         if (!in_array($mode, $allowed, true)) {
             $this->error('Unsupported fault mode: ' . $mode);
             return 64;

@@ -10,8 +10,11 @@ network_name="${project_name}_default"
 compose=(docker compose --project-name "$project_name" --file "$compose_file")
 assertion_log="$results_directory/assertions.log"
 runtime_disconnected=0
+supervised_since=
 fault_scenarios=${FAULT_SCENARIOS:-all}
 fault_retry_after=${FAULT_RETRY_AFTER:-10}
+
+source "$fault_directory/cgroup.sh"
 
 mkdir -p "$results_directory"
 find "$results_directory" -maxdepth 1 -type f ! -name .gitkeep -delete
@@ -37,13 +40,18 @@ fi
 fault_retry_timeout=$((fault_retry_after + 20))
 
 cleanup() {
+    if [ -n "$supervised_since" ]; then
+        capture_kernel_log "$supervised_since" cow-supervised-loss
+    fi
+    capture_pending_oom || true
+    stop_oom_unit || record "FAIL | Could not stop the isolated allocator service."
     if [ "$runtime_disconnected" -eq 1 ]; then
         runtime_container=$("${compose[@]}" ps -q runtime 2>/dev/null || true)
         if [ -n "$runtime_container" ]; then
             docker network connect "$network_name" "$runtime_container" >/dev/null 2>&1 || true
         fi
     fi
-    "${compose[@]}" --profile oom down --remove-orphans >/dev/null 2>&1 || true
+    "${compose[@]}" --profile oom --profile supervision down --remove-orphans >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -220,7 +228,7 @@ redis_is_healthy() {
 
 reset_fault_state() {
     compose_exec redis redis-cli FLUSHALL >/dev/null
-    compose_exec runtime sh -lc 'rm -f /fault-results/events.log /fault-results/*.marker'
+    compose_exec runtime sh -lc 'rm -f /fault-results/events.log /fault-results/*.marker /fault-results/*.marker.armed'
 }
 
 enqueue_fault() {
@@ -271,15 +279,6 @@ memory_event_value() {
     local service=$1
     local key=$2
     compose_exec "$service" awk -v key="$key" '$1 == key { print $2; exit }' /sys/fs/cgroup/memory.events
-}
-
-memory_event_increased() {
-    local service=$1
-    local key=$2
-    local baseline=$3
-    local current
-    current=$(memory_event_value "$service" "$key")
-    [ "$current" -gt "$baseline" ]
 }
 
 capture_cgroup_memory() {
@@ -530,16 +529,30 @@ run_cow_kernel_oom() {
     capture_cgroup_memory cow-oom "$results_directory/cow-kernel-oom-startup-cgroup.txt"
     baseline_oom=$(memory_event_value cow-oom oom_kill)
     assert_equal 0 "$baseline_oom" "The COW pool started without an accidental kernel OOM kill"
-    enqueue_fault kernel-oom-once cow-kernel-fault
+    local original_workers observer_pid worker
+    original_workers=$(inspector cow-oom worker-pids "$master_pid")
+    observer_pid=$(inspector cow-oom observer-pids "$master_pid")
+    enqueue_fault kernel-oom-once cow-kernel-fault 30
+    prepare_worker_oom cow-oom cow-kernel-fault
+    failed_pid=$(event_pid cow-kernel-fault started 1)
+    grep -Fxq "$failed_pid" < <(tr ' ' '\n' <<< "$original_workers") || fail 'The selected allocator was not an original COW worker.'
     enqueue_fault delay cow-kernel-survivor 5
-    enqueue_fault success cow-kernel-sentinel
-    wait_for "kernel OOM kill event for COW" 30 memory_event_increased cow-oom oom_kill "$baseline_oom"
+    wait_for "COW sibling job start" 4 event_exists cow-kernel-survivor started 1
+    touch "$results_directory/cow-kernel-fault.marker.armed"
+    wait_for "worker-only kernel OOM for COW" 20 worker_oom_observed
+    verify_worker_oom
     capture_oom_checkpoint cow-oom cow-kernel-oom
-    process_alive cow-oom "$master_pid" || fail "The COW master died in the cgroup OOM event."
+    process_alive cow-oom "$master_pid" || fail "The COW master died during the isolated worker OOM."
+    process_alive cow-oom "$observer_pid" || fail "The COW observer died during the isolated worker OOM."
+    for worker in $original_workers; do
+        if [ "$worker" != "$failed_pid" ]; then
+            process_alive cow-oom "$worker" || fail "Unrelated COW worker $worker disappeared."
+        fi
+    done
+    enqueue_fault success cow-kernel-sentinel
     wait_for "COW kernel-OOM retry" 30 event_exists cow-kernel-fault finished 2
     wait_for "COW survivor completion" 15 event_exists cow-kernel-survivor finished 1
     wait_for "COW OOM sentinel completion" 15 event_exists cow-kernel-sentinel finished 1
-    failed_pid=$(event_pid cow-kernel-fault started 1)
     wait_for "kernel-killed COW PID disappearance" 8 process_absent cow-oom "$failed_pid"
     process_alive cow-oom "$master_pid" || fail "The COW master died in the cgroup OOM event."
     wait_for "COW OOM slot restoration" 15 cow_layout_ready cow-oom "$master_pid" 3
@@ -551,7 +564,9 @@ run_cow_kernel_oom() {
     wait_for "empty Redis queue after COW OOM" 10 queue_is_empty
     final_oom=$(memory_event_value cow-oom oom_kill)
     delta_oom=$((final_oom - baseline_oom))
-    assert_equal 1 "$delta_oom" "Exactly one COW process was killed by the kernel OOM killer"
+    assert_equal 0 "$delta_oom" "The COW container had no other kernel OOM victims"
+    verify_worker_oom
+    stop_oom_unit
     capture_cgroup_memory cow-oom "$results_directory/cow-kernel-oom-cgroup.txt"
     inspector cow-oom layout "$master_pid" > "$results_directory/cow-kernel-oom-layout.txt"
     compose_exec cow-oom ps -eo pid,ppid,pgid,stat,args > "$results_directory/cow-kernel-oom-processes.txt"
@@ -571,15 +586,28 @@ run_official_kernel_oom() {
     capture_cgroup_memory native-oom "$results_directory/official-kernel-oom-startup-cgroup.txt"
     baseline_oom=$(memory_event_value native-oom oom_kill)
     assert_equal 0 "$baseline_oom" "The official pool started without an accidental kernel OOM kill"
-    enqueue_fault kernel-oom-once official-kernel-fault
+    local original_workers worker
+    original_workers=$(inspector native-oom other-pids "$launcher_pid")
+    enqueue_fault kernel-oom-once official-kernel-fault 30
+    prepare_worker_oom native-oom official-kernel-fault
+    failed_pid=$(event_pid official-kernel-fault started 1)
+    grep -Fxq "$failed_pid" < <(tr ' ' '\n' <<< "$original_workers") || fail 'The selected allocator was not an original native worker.'
     enqueue_fault delay official-kernel-survivor 5
-    enqueue_fault success official-kernel-sentinel
-    wait_for "kernel OOM kill event for official worker" 30 memory_event_increased native-oom oom_kill "$baseline_oom"
+    wait_for "native sibling job start" 4 event_exists official-kernel-survivor started 1
+    touch "$results_directory/official-kernel-fault.marker.armed"
+    wait_for "worker-only kernel OOM for native Laravel" 20 worker_oom_observed
+    verify_worker_oom
     capture_oom_checkpoint native-oom official-kernel-oom
+    process_alive native-oom "$launcher_pid" || fail "The native launcher died during the isolated worker OOM."
+    for worker in $original_workers; do
+        if [ "$worker" != "$failed_pid" ]; then
+            process_alive native-oom "$worker" || fail "Unrelated native worker $worker disappeared."
+        fi
+    done
+    enqueue_fault success official-kernel-sentinel
     wait_for "official kernel-OOM retry" 30 event_exists official-kernel-fault finished 2
     wait_for "official OOM survivor completion" 15 event_exists official-kernel-survivor finished 1
     wait_for "official OOM sentinel completion" 15 event_exists official-kernel-sentinel finished 1
-    failed_pid=$(event_pid official-kernel-fault started 1)
     survivor_pid=$(event_pid official-kernel-survivor started 1)
     wait_for "kernel-killed official PID disappearance" 8 process_absent native-oom "$failed_pid"
     process_alive native-oom "$survivor_pid" || fail "An unrelated official worker died during the OOM event."
@@ -592,7 +620,9 @@ run_official_kernel_oom() {
     wait_for "empty Redis queue after official OOM" 10 queue_is_empty
     final_oom=$(memory_event_value native-oom oom_kill)
     delta_oom=$((final_oom - baseline_oom))
-    assert_equal 1 "$delta_oom" "Exactly one official worker was killed by the kernel OOM killer"
+    assert_equal 0 "$delta_oom" "The native container had no other kernel OOM victims"
+    verify_worker_oom
+    stop_oom_unit
     capture_cgroup_memory native-oom "$results_directory/official-kernel-oom-cgroup.txt"
     inspector native-oom layout "$launcher_pid" > "$results_directory/official-kernel-oom-layout.txt"
     compose_exec native-oom ps -eo pid,ppid,pgid,stat,args > "$results_directory/official-kernel-oom-processes.txt"
@@ -600,6 +630,73 @@ run_official_kernel_oom() {
     stop_official native-oom "$launcher_pid"
     "${compose[@]}" --profile oom stop native-oom >/dev/null
     pass "Official Laravel preserved surviving workers and retried the job, but did not restore lost concurrency."
+}
+
+supervised_master_ids() {
+    jq -Rr 'fromjson? | select(.type == "master_started") | .payload.master_id' \
+        "$results_directory/cow-supervised.log" | sort -u
+}
+
+supervised_restarted() {
+    local container=$1 old_init=$2 new_init
+    new_init=$(docker inspect --format '{{.State.Pid}}' "$container")
+    [ "$new_init" -gt 0 ] && [ "$new_init" != "$old_init" ] &&
+        [ "$(docker inspect --format '{{.RestartCount}}' "$container")" -eq 1 ] &&
+        [ "$(supervised_master_ids | word_count)" -eq 2 ]
+}
+
+run_cow_supervised_loss() {
+    record "SCENARIO | Docker restarts the COW service after an external master SIGKILL"
+    reset_fault_state
+    command -v jq >/dev/null || fail 'The supervisor recovery scenario requires jq.'
+    "${compose[@]}" --profile supervision up -d cow-supervised >/dev/null
+    local container old_init master worker old_group new_group
+    container=$("${compose[@]}" ps -q cow-supervised)
+    old_init=$(docker inspect --format '{{.State.Pid}}' "$container")
+    wait_for "supervised master PID file" 10 test -s "$results_directory/cow-supervised.pid"
+    master=$(cat "$results_directory/cow-supervised.pid")
+    wait_for "supervised pool startup" 15 cow_layout_ready cow-supervised "$master" 3
+    assert_equal 0 "$(docker inspect --format '{{.RestartCount}}' "$container")" 'The supervisor has not restarted the service'
+    docker top "$container" -eo pid,ppid,stat,args > "$results_directory/cow-supervised-before.txt"
+    old_group=$(container_cgroup "$container") || fail "Could not identify the supervised service cgroup."
+    capture_host_cgroup "$old_group" "$results_directory/cow-supervised-cgroup-before.txt"
+    assert_equal 0 "$(cgroup_event "$old_group/memory.events" oom_kill)" 'No OOM kill preceded the supervised fault'
+    docker inspect --format '{{.State.Pid}} {{.RestartCount}}' "$container" > "$results_directory/cow-supervised-state-before.txt"
+    # Let Docker finish the initial startup before introducing the fault.
+    sleep 10
+    enqueue_fault master-loss-once cow-master-fault 30
+    wait_for "reserved job before losing the master" 10 test -s "$results_directory/cow-master-fault.marker"
+    assert_equal 1 "$(event_count cow-master-fault started)" 'One job attempt is reserved before losing the master'
+    supervised_since=$(date +%s)
+    if ! compose_exec cow-supervised kill -KILL "$master"; then
+        record "OBSERVATION | The kill command lost its container session; checking whether Docker restarted it."
+    fi
+    wait_for "automatic Docker restart with a new master" 20 supervised_restarted "$container" "$old_init"
+    master=$(cat "$results_directory/cow-supervised.pid")
+    wait_for "replacement supervised pool" 15 cow_layout_ready cow-supervised "$master" 3
+    enqueue_fault success cow-supervised-sentinel
+    wait_for "reserved job recovery after master loss" "$fault_retry_timeout" event_exists cow-master-fault finished 2
+    wait_for "post-restart sentinel" 10 event_exists cow-supervised-sentinel finished 1
+    wait_for "empty Redis queue after supervised recovery" 10 queue_is_empty
+    for worker in $(awk 'NR > 1 { print $1 }' "$results_directory/cow-supervised-before.txt"); do
+        [ ! -d "/proc/$worker" ] || fail "Original container process $worker remains after the supervisor restart."
+    done
+    wait_for "zombie-free replacement master" 5 no_child_zombies cow-supervised "$master"
+    assert_equal 2 "$(event_count cow-master-fault started)" 'Supervised recovery retried the reserved job exactly once'
+    assert_equal 1 "$(event_count cow-master-fault finished)" 'Only the retry reached job-body completion'
+    assert_equal 1 "$(event_count cow-supervised-sentinel started)" 'The post-restart sentinel ran once'
+    assert_equal 1 "$(docker inspect --format '{{.RestartCount}}' "$container")" 'Docker restarted the service exactly once'
+    docker top "$container" -eo pid,ppid,stat,args > "$results_directory/cow-supervised-after.txt"
+    new_group=$(container_cgroup "$container") || fail "Could not identify the replacement service cgroup."
+    capture_host_cgroup "$new_group" "$results_directory/cow-supervised-cgroup-after.txt"
+    assert_equal 0 "$(cgroup_event "$new_group/memory.events" oom_kill)" 'No OOM kill occurred in the replacement service'
+    capture_kernel_log "$supervised_since" cow-supervised-loss
+    supervised_since=
+    docker inspect --format '{{.State.Pid}} {{.RestartCount}}' "$container" > "$results_directory/cow-supervised-state-after.txt"
+    supervised_master_ids > "$results_directory/cow-supervised-master-ids.txt"
+    archive_events cow-supervised-loss
+    "${compose[@]}" --profile supervision stop cow-supervised >/dev/null
+    pass 'Docker replaced a lost master and the new pool recovered the reserved job.'
 }
 
 record_environment() {
@@ -620,8 +717,12 @@ record_environment() {
     } > "$results_directory/environment.txt"
 }
 
+if scenario_enabled cow-kernel-oom || scenario_enabled official-kernel-oom; then
+    require_oom_isolation
+fi
+
 record "START | Building the Laravel fault-injection image."
-"${compose[@]}" --profile oom down --volumes --remove-orphans >/dev/null 2>&1 || true
+"${compose[@]}" --profile oom --profile supervision down --volumes --remove-orphans >/dev/null 2>&1 || true
 "${compose[@]}" build runtime
 "${compose[@]}" up -d redis runtime >/dev/null
 wait_for "Redis health" 20 redis_is_healthy
@@ -644,6 +745,9 @@ if scenario_enabled official-network; then
 fi
 if scenario_enabled official-redis-crash; then
     run_official_redis_crash
+fi
+if scenario_enabled cow-supervised-loss; then
+    run_cow_supervised_loss
 fi
 if scenario_enabled cow-kernel-oom; then
     run_cow_kernel_oom

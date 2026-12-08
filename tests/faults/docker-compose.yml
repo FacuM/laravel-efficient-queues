@@ -40,6 +40,12 @@ services:
       dockerfile: benchmarks/Dockerfile
     command: ["sleep", "infinity"]
 
+  cow-supervised:
+    <<: *runtime
+    restart: always
+    command: ["sh", "/package/tests/faults/supervised.sh"]
+    profiles: ["supervision"]
+
   cow-oom:
     <<: *runtime
     command: ["sleep", "infinity"]
