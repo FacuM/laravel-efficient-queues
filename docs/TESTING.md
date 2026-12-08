@@ -17,6 +17,10 @@ Unit tests cover IPC, Linux memory parsing/group sampling, credential redaction,
 
 Integration tests cover provider and route registration, local dashboard access, distinct child PIDs, global max jobs, release/retry in a fresh child, failure, timeout, repeated worker and observer kills, master death, connection-loss backoff, PHP memory exhaustion, graceful `SIGTERM`, strict socket/transaction rejection, telemetry, redaction, API, and pruning. Process tests use actual Linux forks, signals, `/proc`, and `waitpid()`, not mocked PCNTL calls.
 
+## Laravel compatibility checks
+
+Push and pull request CI runs smoke tests on Laravel 12 and 13 and keeps the historical Laravel 5.5–8 jobs. Run **Historical compatibility (Laravel 9–11)** manually from GitHub Actions to rerun those three historical jobs. Composer can fail before PHPUnit starts. See [Compatibility](COMPATIBILITY.md) for the tested versions and the current dependency blocker.
+
 ## Fault-injection matrix
 
 For worker-only OOM isolation and the separate supervised master-loss case, see the [fault harness requirements and selectors](FAULT-INJECTION-VALIDATION.md).

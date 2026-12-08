@@ -28,11 +28,11 @@ On images that omit PCNTL, enable it before starting workers. Use Linux with `/p
 
 ## Install the tagged package
 
-GitHub VCS is the distribution channel. The latest existing tag is `v0.2.0`.
+GitHub VCS is the distribution channel. Use these commands once the `v1.0.0` tag is available.
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:0.2.0
+composer require facum/laravel-efficient-queues:1.0.0
 php artisan vendor:publish --tag=efficient-queues-config
 ```
 
@@ -137,11 +137,11 @@ Avoid an unscoped `php artisan migrate` on this tag because it can create teleme
 | Native option | COW behavior |
 | --- | --- |
 | `connection`, `--queue` | Passed to installed Laravel worker in the child. |
-| `--once` | One slot. The reviewed build reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
+| `--once` | One slot. Version 1.0.0 reports `once_completed` after one attempt or a successful empty check, and `once_skipped` if maintenance, a pause, or a custom callback skips the read. Use `--force` to run in maintenance. The `v0.2.0` one-shot path lacks that maintenance guard. |
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
-| `--max-jobs`, `--max-time` | Global across the master. On `v0.2.0`, omit `--max-jobs` for dynamic pools or upgrade before using it. The reviewed build [rotates reservation capacity and paces empty retries](OPERATIONS.md#dynamic-pools). |
+| `--max-jobs`, `--max-time` | Global across the master. On `v0.2.0`, omit `--max-jobs` for dynamic pools or upgrade before using it. Version 1.0.0 [rotates reservation capacity and paces empty retries](OPERATIONS.md#dynamic-pools). |
 | `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
 | `--sleep` | Native empty-queue sleep. While the timed empty interval is open, once every slot confirms empty the master schedules the next probes using `--sleep` with a 100 ms minimum. |
 | `--rest` | Master-side slot replacement delay. The timed reprobe schedule above overrides this delay. A slot whose earlier probe expires at the deadline can still wait for its normal replacement delay. |
@@ -152,6 +152,6 @@ Deprecated `--daemon` is accepted and has no additional effect.
 
 In `v0.2.0`, a one-shot run reports `once_completed` when its worker exits, even if a custom callback returned `null` without reading. A run with `--stop-when-empty` can report `queue_empty` in the same situation while jobs are still queued. Check the backend before treating either exit reason as confirmation that the queue was drained.
 
-The tag requires `--stop-when-empty` to enable the master's empty-queue check. Passing both empty flags can still exit early. On runtimes with the native `stopWhenEmptyFor` worker option, including Laravel 13.45.0, the tag leaves timing to Laravel. Laravel can stop a child after one empty read because `--stop-when-empty` is also set. The master can then report `queue_empty` as soon as it accepts the empty result from each slot, before the requested interval passes. Use the reviewed build if you need the master to enforce an empty interval across all slots.
+The tag requires `--stop-when-empty` to enable the master's empty-queue check. Passing both empty flags can still exit early. On runtimes with the native `stopWhenEmptyFor` worker option, including Laravel 13.45.0, the tag leaves timing to Laravel. Laravel can stop a child after one empty read because `--stop-when-empty` is also set. The master can then report `queue_empty` as soon as it accepts the empty result from each slot, before the requested interval passes. Use v1.0.0 if you need the master to enforce an empty interval across all slots.
 
-In the reviewed build, a custom Laravel pop callback must use the supplied `$pop` function to confirm that every requested queue is empty. The callback can inspect the application queue manager and its original driver. If it returns `null` after a direct driver read or without reading, the result stays unconfirmed. With `--once`, the master exits with `once_skipped`. With `--stop-when-empty` or `--stop-when-empty-for`, it warns once (`unconfirmed_custom_pop` in JSON output) and waits at least one second before retrying that slot. A longer `--rest` still applies. The worker can still process jobs returned by the callback. Use `--max-time` to limit how long the master keeps probing before it starts a graceful shutdown.
+In 1.0.0, a custom Laravel pop callback must use the supplied `$pop` function to confirm that every requested queue is empty. The callback can inspect the application queue manager and its original driver. If it returns `null` after a direct driver read or without reading, the result stays unconfirmed. With `--once`, the master exits with `once_skipped`. With `--stop-when-empty` or `--stop-when-empty-for`, it warns once (`unconfirmed_custom_pop` in JSON output) and waits at least one second before retrying that slot. A longer `--rest` still applies. The worker can still process jobs returned by the callback. Use `--max-time` to limit how long the master keeps probing before it starts a graceful shutdown.

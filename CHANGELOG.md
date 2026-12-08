@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## 1.0.0
+
+### Changed
+
+- Active support covers Laravel 12 and 13. Older Illuminate constraints remain available. Push and pull request CI still runs historical smoke tests for Laravel 5.5–8. Laravel 9–11 moved to a manual workflow and remain unverified because Composer advisories block the full-framework fixtures.
+- Workers use a bounded identifier derived from the master, slot, and generation. Consumers should treat worker identifiers as opaque.
+- The dashboard shows pool names and calculates fleet totals independently of row limits.
+
+### Fixed
+
+- Share reservation capacity across dynamic pools when `--max-jobs` is set, so an empty queue cannot keep later pools from trying. Slots that return empty or skip a confirmed read in a custom pop callback wait at least 100 ms before trying again. Read failures still use the affected slot's backoff.
+- Restrict master cleanup to the original process and contain worker and observer initialization failures inside their respective children.
+- Give the observer a bounded startup window to establish the shared-cache `queue:restart` baseline without using up short run limits. Keep later markers during IPC retries and require the observer to confirm a changed, valid marker before draining the master.
+- Keep Laravel's original queue manager and driver available to custom pop callbacks. Preserve maintenance, pause and timeout behavior in compatibility paths. Require fresh, successful empty reads from every slot before ending an empty interval. Unconfirmed custom pop callbacks emit a warning and retry at a bounded rate in empty-queue modes.
+- Preserve reservation and completion accounting when IPC metadata cannot be encoded or when a job performs synchronous work.
+- Preserve the master start time across observer replacement. Repair partial telemetry migrations and resume interrupted pool-field rollbacks, including schema-qualified and long PostgreSQL index names.
+
+See the [1.0.0 release notes](docs/releases/v1.0.0.md) for installation and rollback steps.
+
 ## [0.2.0] - 2026-08-13
 
 ### Added

@@ -11,11 +11,11 @@ Laravel 12 and 13 are the actively supported lines. CI checks Laravel 12 on PHP 
 
 ## Install and run a canary
 
-The existing `v0.2.0` tag is available through GitHub VCS. Treat it as a prerelease for rollout purposes and start with an isolated queue. Composer resolves it from the tag.
+Once `v1.0.0` is tagged, install it through GitHub VCS. This example uses the default database for telemetry and an isolated Redis queue.
 
 ```bash
 composer config repositories.efficient-queues vcs https://github.com/FacuM/laravel-efficient-queues
-composer require facum/laravel-efficient-queues:0.2.0
+composer require facum/laravel-efficient-queues:1.0.0
 php artisan vendor:publish --tag=efficient-queues-config
 php artisan migrate
 ```

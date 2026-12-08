@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`v0.1.x` is a prerelease. Security fixes apply to the latest published prerelease only.
+For the 1.0 series, the maintained application combinations are Laravel 12 and 13 on a PHP version still receiving security updates. Older Illuminate constraints preserve historical compatibility. They do not extend upstream security support. Use the latest package patch and keep Composer security checks enabled.
 
 ## Reporting
 
