@@ -4,6 +4,7 @@ namespace FacuM\EfficientQueues\Tests\Compatibility;
 
 use FacuM\EfficientQueues\Compatibility\WorkerOptionsFactory;
 use FacuM\EfficientQueues\Console\CommandOptions;
+use FacuM\EfficientQueues\Contracts\PoolTopologyResolver;
 use FacuM\EfficientQueues\EfficientQueuesServiceProvider;
 use FacuM\EfficientQueues\Events\ChildFinished;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -376,6 +377,45 @@ class CompatibilitySmokeTest extends TestCase
 
     public function testAQueueReadErrorDoesNotCountAsEmpty()
     {
+        $this->registerReadErrorConnector();
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $args = array(
+            'connection' => 'read-error', '--queue' => 'empty,failed', '--sleep' => 0,
+            '--max-time' => 2, '--json' => true, '--no-interaction' => true,
+        );
+        $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true)));
+        $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'), $kernel->output());
+        $this->assertSame(1, $kernel->call('queue:cow-work', $args + array('--once' => true)));
+        $this->assertNotFalse(strpos($kernel->output(), '"reason":"fatal"'), $kernel->output());
+    }
+
+    public function testCappedDynamicPoolsBackOffReadErrorsButKeepProbingEmptyQueues()
+    {
+        $this->registerReadErrorConnector();
+        $this->app->instance('test.read-error-pools', new class implements PoolTopologyResolver {
+            public function resolve()
+            {
+                return array(
+                    array('name' => 'failing', 'connection' => 'read-error', 'queue' => 'failed', 'workers' => 1),
+                    array('name' => 'idle', 'connection' => 'read-error', 'queue' => 'empty', 'workers' => 1),
+                );
+            }
+        });
+        $this->app['config']->set('efficient-queues.pools.resolver', 'test.read-error-pools');
+        $this->app['config']->set('efficient-queues.process.connection_failure_backoff_seconds', 10);
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        $status = $kernel->call('queue:cow-work', array(
+            '--max-jobs' => 1, '--max-time' => 3, '--sleep' => 0, '--json' => true, '--no-interaction' => true,
+        ));
+        $output = $kernel->output();
+        $this->assertSame(0, $status, $output);
+        $this->assertSame(1, preg_match_all('/"type":"worker_spawned"[^\n]+"pool":"failing"/', $output), $output);
+        $this->assertGreaterThanOrEqual(2, preg_match_all('/"type":"worker_spawned"[^\n]+"pool":"idle"/', $output), $output);
+        $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
+    }
+
+    private function registerReadErrorConnector()
+    {
         $this->app['queue']->addConnector('read-error', function () {
             return new class extends CompatibilityDisconnectingQueueConnector {
                 public function connect(array $config)
@@ -393,15 +433,6 @@ class CompatibilitySmokeTest extends TestCase
             };
         });
         $this->app['config']->set('queue.connections.read-error', array('driver' => 'read-error'));
-        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
-        $args = array(
-            'connection' => 'read-error', '--queue' => 'empty,failed', '--sleep' => 0,
-            '--max-time' => 2, '--json' => true, '--no-interaction' => true,
-        );
-        $this->assertSame(0, $kernel->call('queue:cow-work', $args + array('--stop-when-empty' => true)));
-        $this->assertNotFalse(strpos($kernel->output(), '"reason":"max_time"'), $kernel->output());
-        $this->assertSame(1, $kernel->call('queue:cow-work', $args + array('--once' => true)));
-        $this->assertNotFalse(strpos($kernel->output(), '"reason":"fatal"'), $kernel->output());
     }
 
     public function testLostQueueConnectionUsesBoundedRestartsAcrossLaravelVersions()
