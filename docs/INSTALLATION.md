@@ -17,8 +17,11 @@ $missing = array_filter($required, function ($name) { return !function_exists($n
 foreach ($missing as $name) {
     fwrite(STDERR, "Missing PHP function: " . $name . PHP_EOL);
 }
-exit(empty($missing) ? 0 : 1);'
-test -r /proc/self/smaps_rollup && echo "Precise PSS available"
+exit(empty($missing) ? 0 : 1);' && {
+    if test -r /proc/self/smaps_rollup; then
+        echo "Precise PSS available"
+    fi
+}
 ```
 
 On images that omit PCNTL, enable it before starting workers. Use Linux with `/proc` for the socket audit.
@@ -90,18 +93,18 @@ If you upgrade from 0.1 and maintain published migrations in a dedicated directo
 
 A schema rollback to the 0.1 shape removes the saved pool assignments, worker connection and queue metadata, and master topology. Reapplying the migration restores the columns with empty values. Keep a backup if you need the old values. Stop every master and observer writing to the database before the schema downgrade. Resume writers only with a build that supports the downgraded schema, or after restoring the schema they expect.
 
-The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup. Use the corrected migration from the newer package build, which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
+The original `v0.2.0` migration fails on SQLite when it drops `pool_name` while its indexes still reference that column. This applies to the vendor file and any unchanged published copy. Run the rehearsal in a disposable copy of the application against a database backup. Use the [corrected migration at commit `6cc7364`](https://github.com/FacuM/laravel-efficient-queues/blob/6cc73642da901d939802980e5b1bd55f911b820f/database/migrations/2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php), which drops the indexes on `job_runs`, `queue_depths`, and `workers` before dropping their pool columns.
 
-If you use published copies, compare the file in the directory your deployment actually migrates. This example uses the dedicated telemetry path from above:
+Save the corrected file in a scratch directory such as `database/rollback` under its original filename. If you use published copies, compare that file with the copy in the directory your deployment actually migrates:
 
 ```bash
 migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php
 published_dir=database/migrations/telemetry
 diff -u "$published_dir/$migration" \
-    "vendor/facum/laravel-efficient-queues/database/migrations/$migration"
+    "database/rollback/$migration"
 ```
 
-Use the corrected published file with any local changes preserved. For a vendor-only installation, put the corrected file from the newer build in a scratch directory in the disposable app, such as `database/rollback`. Keep the original filename so Laravel can find the migration's record. Leave the tagged vendor files untouched. Point Artisan directly at the corrected file:
+Use the corrected published file with any local changes preserved. For a vendor-only installation, use the scratch copy from the linked commit. Keep the original filename so Laravel can find the migration's record. Point Artisan directly at the corrected file and leave the tagged vendor files untouched:
 
 ```bash
 migration=2026_08_13_000000_add_pool_fields_to_efficient_queue_telemetry_tables.php

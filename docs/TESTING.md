@@ -19,6 +19,8 @@ Integration tests cover provider and route registration, local dashboard access,
 
 ## Fault-injection matrix
 
+For worker-only OOM isolation and the separate supervised master-loss case, see the [fault harness requirements and selectors](FAULT-INJECTION-VALIDATION.md).
+
 Run the Docker/Redis comparison against official Laravel workers:
 
 ```bash

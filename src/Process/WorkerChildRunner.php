@@ -378,7 +378,7 @@ class WorkerChildRunner
         }
         $startedAt = $probe->emptySince();
         if ($state['started'] || $state['stopped_for_empty'] === false ||
-            ($startedAt === null && (!$checkEmpty || !$probe->customPopReturnedNull()))) {
+            ($startedAt === null && !$probe->customPopReturnedNull())) {
             return;
         }
 

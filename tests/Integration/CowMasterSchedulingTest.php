@@ -40,7 +40,7 @@ class CowMasterSchedulingTest extends TestCase
         $this->assertSame('max_time', $this->state($master, 'shutdownReason'));
     }
 
-    public function testOnlyConfirmedEmptyCappedSlotsGetTheIdleDelay()
+    public function testCappedSlotsDistinguishIdleDelaysFromPausesAndErrors()
     {
         $master = $this->app->make(CowMaster::class);
         $this->setState($master, 'dynamicPools', true);
@@ -72,6 +72,11 @@ class CowMasterSchedulingTest extends TestCase
         $pool['queue'] = 'replacement';
         $this->callMaster($master, 'applyPoolTopology', array($pool));
         $this->assertSame(array(), $this->state($master, 'cappedEmptyRetryAt'));
+
+        $this->reapIdleSlot($master, 'alpha', 'worker_empty_unconfirmed');
+        $this->assertSame(array('alpha:1' => 100.1), $this->state($master, 'cappedEmptyRetryAt'));
+        $this->assertSame(array(), $this->state($master, 'emptySlots'));
+        $this->assertNull($this->state($master, 'emptySince'));
     }
 
     private function reapIdleSlot(CowMaster $master, $pool, $event)

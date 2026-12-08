@@ -310,6 +310,47 @@ class CompatibilitySmokeTest extends TestCase
         }
     }
 
+    public function testCappedDynamicPoolPacesUnconfirmedCallbackReturns()
+    {
+        $worker = $this->app['queue.worker'];
+        if (!method_exists($worker, 'popUsing')) {
+            $this->markTestSkipped('The installed Laravel Worker has no custom pop callbacks.');
+        }
+        $this->app->instance('test.custom-pop-pool', new class implements PoolTopologyResolver {
+            public function resolve()
+            {
+                return array(array('name' => 'idle', 'connection' => 'sync', 'queue' => 'default', 'workers' => 1));
+            }
+        });
+        $this->app['config']->set('efficient-queues.pools.resolver', 'test.custom-pop-pool');
+        $name = 'capped-custom-pop';
+        $worker->setName($name);
+        $kernel = $this->app->make('Illuminate\\Contracts\\Console\\Kernel');
+        try {
+            foreach (array(
+                function () { return Queue::connection('sync')->pop('default'); },
+                function () { return null; },
+            ) as $callback) {
+                $worker::popUsing($name, $callback);
+                $status = $kernel->call('queue:cow-work', array(
+                    '--max-jobs' => 1, '--max-time' => 2, '--sleep' => 0, '--rest' => 0,
+                    '--json' => true, '--no-interaction' => true,
+                ));
+                $output = $kernel->output();
+                $this->assertSame(0, $status, $output);
+                $starts = substr_count($output, '"type":"worker_spawned"');
+                $this->assertGreaterThanOrEqual(2, $starts, $output);
+                $this->assertLessThanOrEqual(21, $starts, $output);
+                $this->assertNotFalse(strpos($output, '"reason":"max_time"'), $output);
+                $this->assertSame(0, substr_count($output, '"type":"job_started"'), $output);
+                $this->assertSame(0, substr_count($output, '"code":"unconfirmed_custom_pop"'), $output);
+            }
+        } finally {
+            $worker::popUsing($name, null);
+            $worker->setName(null);
+        }
+    }
+
     public function testCustomPopCanInspectTheConnectedManager()
     {
         $this->assertCustomPopOutcome(function ($pop, $queue) {

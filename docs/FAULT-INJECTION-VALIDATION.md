@@ -94,7 +94,11 @@ FAULT_SCENARIOS=official-network,official-redis-crash ./tests/faults/run.sh
 FAULT_SCENARIOS=cow-kernel-oom,official-kernel-oom ./tests/faults/run.sh
 ```
 
-Supported selectors are `cow-runtime`, `official-external-kill`, `official-sigkill`, `official-php-oom`, `official-network`, `official-redis-crash`, `cow-kernel-oom`, and `official-kernel-oom`.
+Supported selectors are `cow-runtime`, `official-external-kill`, `official-sigkill`, `official-php-oom`, `official-network`, `official-redis-crash`, `cow-supervised-loss`, `cow-kernel-oom`, and `official-kernel-oom`.
+
+The two kernel OOM scenarios require rootful Docker with the systemd cgroup v2 driver and root or passwordless sudo on the test host. They stop before allocating memory if that isolation cannot be set up. Each test moves only the allocating worker into a dedicated, limited cgroup before allowing the allocation. The master or native launcher and the other workers remain in the original container cgroup. The test fails if the original cgroup reaches OOM or loses another process. The harness saves the allocator's host and container PIDs, both cgroups' counters, and the kernel journal when available.
+
+The separate `cow-supervised-loss` scenario kills the master with `SIGKILL` while it has a reserved job. It checks that Docker's restart policy starts a new master, the original container processes disappear, the reserved job gets one retry, and the replacement processes a sentinel. This scenario does not induce an OOM. The historical results below used the earlier shared-cgroup fixture.
 
 Each run recreates its Compose network and Redis volume, clears previous local artifacts, builds the fixture, and tears the containers down on success, failure, interrupt, or termination. Raw local evidence is written to `tests/faults/results/` and ignored by Git except for `.gitkeep`.
 
