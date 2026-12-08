@@ -137,6 +137,8 @@ class ApplicationPoolResolver implements \FacuM\EfficientQueues\Contracts\PoolTo
 
 Set `pools.resolver` to the class and run a single master for the whole topology. Replace the static per-pool service entries with one dynamic entry that omits `--queue` and `--workers`. Each master loads the entire configured resolver, so running two masters with this example starts eight critical and four default slots. Use separate configurations with disjoint resolvers if you need independent masters. The observer reads the topology immediately after it forks and refreshes it every `pools.refresh_seconds`. An invalid update leaves the last valid topology in use. Dynamic mode rejects `--once`, `--stop-when-empty`, and `--stop-when-empty-for`.
 
+With a positive `--max-jobs`, the master limits attempts across the entire topology and rotates which pool gets the next available slot. An idle child releases its capacity after an empty iteration so another pool can try. Keep connector reads bounded. For example, a Redis queue with `block_for=0` can hold the slot while waiting indefinitely. Without an attempt cap, idle slots keep polling their own queues.
+
 ## Health and capacity
 
 Combine recent heartbeat, expected version, queue-age/depth trend, process-manager state, and separate broker connectivity. One failed telemetry batch is not a reason to restart a working pool.

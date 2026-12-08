@@ -124,7 +124,7 @@ In a non-interactive production deployment, Laravel requires `--force` on `migra
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
-| `--max-jobs`, `--max-time` | Global across the master. |
+| `--max-jobs`, `--max-time` | Global across the master. With a positive attempt cap, [dynamic pools](OPERATIONS.md#dynamic-pools) share the available reservation capacity. |
 | `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
 | `--sleep` | Native empty-queue sleep. While the timed empty interval is open, once every slot confirms empty the master schedules the next probes using `--sleep` with a 100 ms minimum. |
 | `--rest` | Master-side slot replacement delay. The timed reprobe schedule above overrides this delay. A slot whose earlier probe expires at the deadline can still wait for its normal replacement delay. |
