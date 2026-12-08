@@ -23,7 +23,7 @@ stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 ```
 
-`stopasgroup=false` sends `SIGTERM` to the master so the observer can flush during the drain. `killasgroup=true` lets Supervisor kill the group if the master is still running after `stopwaitsecs`. Allow enough time for the package's shutdown grace and the observer's final flush.
+`stopasgroup=false` sends `SIGTERM` to the master so the observer can flush during the drain. `killasgroup=true` lets Supervisor kill the group if the master is still running after `stopwaitsecs`. Allow enough time for the worker drain and the [observer shutdown window](#signals).
 
 ## systemd
 
@@ -50,7 +50,7 @@ StandardError=journal
 WantedBy=multi-user.target
 ```
 
-`KillMode=mixed` sends the initial `SIGTERM` to the master. systemd kills remaining processes in the unit's cgroup after the master exits or `TimeoutStopSec` expires. Allow enough time for the master to drain workers and finish the observer's flush.
+`KillMode=mixed` sends the initial `SIGTERM` to the master. systemd kills remaining processes in the unit's cgroup after the master exits or `TimeoutStopSec` expires. Allow enough time for the worker drain and the [observer shutdown window](#signals).
 
 ## Containers and Kubernetes
 
@@ -115,8 +115,9 @@ Text startup logs show a shortened master ID and slot count. They omit the packa
 | `SIGUSR2` | Pause new slots and current workers. |
 | `SIGCONT` | Resume slots and workers. |
 
-The master escalates after `shutdown_grace_seconds`.
-Set `shutdown_grace_seconds` to `0` when jobs must drain indefinitely. The external process manager and container runtime must then permit the same unbounded drain.
+The master escalates worker shutdown after `shutdown_grace_seconds`. Set it to `0` when jobs must drain indefinitely. The external process manager and container runtime must then permit the same unbounded worker drain.
+
+After reaping the workers, the master sends the observer a shutdown message and waits about two seconds for it to exit. If the observer is still running, the master kills and reaps it. Set the external stop timeout to allow both stages. A longer external timeout does not extend the observer's internal window. A slow or blocked telemetry batch may remain unwritten even when the worker drain completes.
 
 ## Dynamic pools
 
@@ -137,7 +138,9 @@ class ApplicationPoolResolver implements \FacuM\EfficientQueues\Contracts\PoolTo
 
 Set `pools.resolver` to the class and run a single master for the whole topology. Replace the static per-pool service entries with one dynamic entry that omits `--queue` and `--workers`. Each master loads the entire configured resolver, so running two masters with this example starts eight critical and four default slots. Use separate configurations with disjoint resolvers if you need independent masters. The observer reads the topology immediately after it forks and refreshes it every `pools.refresh_seconds`. An invalid update leaves the last valid topology in use. Dynamic mode rejects `--once`, `--stop-when-empty`, and `--stop-when-empty-for`.
 
-With a positive `--max-jobs`, the master limits attempts across the entire topology and rotates which pool gets the next available slot. An idle child releases its capacity after an empty iteration so another pool can try immediately. After a confirmed empty read, the same slot waits at least 100 ms before it can start again. A longer `--rest` still applies. If a queue read throws, the affected slot uses the normal [failure backoff](#queue-connection-loss) before retrying. Keep connector reads bounded. For example, a Redis queue with `block_for=0` can hold the slot while waiting indefinitely. Without an attempt cap, idle slots keep polling their own queues.
+On `v0.2.0`, a positive `--max-jobs` can leave later pools waiting indefinitely. Workers in the first empty pool can hold all the reservation capacity while polling. Leave the attempt cap unset on that tag or upgrade before using it.
+
+In the reviewed build, a positive `--max-jobs` limits attempts across the entire topology and the master rotates which pool gets the next available slot. An idle child releases its capacity after an empty iteration so another pool can try immediately. After a confirmed empty read, the same slot waits at least 100 ms before it can start again. A longer `--rest` still applies. If a queue read throws, the affected slot uses the normal [failure backoff](#queue-connection-loss) before retrying. Keep connector reads bounded. For example, a Redis queue with `block_for=0` can hold the slot while waiting indefinitely. Without an attempt cap, idle slots keep polling their own queues.
 
 ## Health and capacity
 

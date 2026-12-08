@@ -115,6 +115,20 @@ Use the actual published file for `rollback_file` if your app manages the migrat
 
 In a non-interactive production deployment, Laravel requires `--force` on `migrate:rollback`. Add it after verifying the backup, the target connection, and that the pool migration is the latest applied migration on that connection.
 
+### Keep migrations scoped after returning to v0.1.0
+
+On Laravel 12 and 13, the `v0.1.0` service provider always registers the package's vendor migration directory, even with `telemetry.load_migrations=false`. That tag ships `2026_01_01_000000_create_efficient_queue_telemetry_tables.php`, which uses the connection selected by Artisan.
+
+If you restored `v0.1.0` after the scoped pool-fields rollback and keep telemetry on a separate connection, run application migrations from app-only paths. For example, if the app's migrations are directly in `database/migrations` and your telemetry copies are in the separate subdirectory `database/migrations/telemetry`, use:
+
+```bash
+php artisan migrate --database=sqlite --path=database/migrations
+```
+
+Use your app's actual connection name and pass each app-only path explicitly. Move any published telemetry migration out of those paths first. If you need to migrate the dedicated telemetry connection, point `--path` at its dedicated directory or at the exact vendor migration file. Keep its original filename so Laravel can match the migration history.
+
+Avoid an unscoped `php artisan migrate` on this tag because it can create telemetry tables in the application database. Avoid `php artisan migrate --database=telemetry` without `--path` because it can apply app migrations to the telemetry database. After the scoped pool-fields rollback, an additional unscoped `migrate:rollback --database=telemetry --step=1` can drop the base telemetry tables. Keep those tables and their migration history when reverting the package.
+
 ## Command mapping
 
 | Native option | COW behavior |
@@ -124,7 +138,7 @@ In a non-interactive production deployment, Laravel requires `--force` on `migra
 | `--stop-when-empty` | Every logical slot must observe empty. |
 | `--stop-when-empty-for` | Tracks the empty interval across all slots. |
 | `--backoff`, `--delay` | Reflected into installed `WorkerOptions`. |
-| `--max-jobs`, `--max-time` | Global across the master. With a positive attempt cap, [dynamic pools](OPERATIONS.md#dynamic-pools) share the available reservation capacity. |
+| `--max-jobs`, `--max-time` | Global across the master. On `v0.2.0`, omit `--max-jobs` for dynamic pools or upgrade before using it. The reviewed build [rotates reservation capacity and paces empty retries](OPERATIONS.md#dynamic-pools). |
 | `--memory`, `--timeout`, `--tries`, `--force` | Native per-child values. The `--once` path does not arm the `--timeout` alarm. |
 | `--sleep` | Native empty-queue sleep. While the timed empty interval is open, once every slot confirms empty the master schedules the next probes using `--sleep` with a 100 ms minimum. |
 | `--rest` | Master-side slot replacement delay. The timed reprobe schedule above overrides this delay. A slot whose earlier probe expires at the deadline can still wait for its normal replacement delay. |
